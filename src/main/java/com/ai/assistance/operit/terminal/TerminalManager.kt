@@ -96,15 +96,13 @@ class TerminalManager private constructor(
     
     // SharedPreferences for reading settings
     private val prefs = context.getSharedPreferences("terminal_settings", Context.MODE_PRIVATE)
+    /** The chroot mode the start script was last written with; null before it is written. */
+    @Volatile private var scriptChroot: Boolean? = null
 
     // 核心组件
     private val sessionManager = SessionManager(this)
     private val outputProcessor = OutputProcessor(
-        onCommandExecutionEvent = { event ->
-            coroutineScope.launch {
-                _commandExecutionEvents.emit(event)
-            }
-        },
+        onCommandExecutionEvent = { event -> queueCommandEvent(event) },
         onDirectoryChangeEvent = { event ->
             coroutineScope.launch {
                 _directoryChangeEvents.emit(event)
@@ -135,6 +133,30 @@ class TerminalManager private constructor(
 
     // 暴露会话管理器的状态
     val terminalState: StateFlow<TerminalState> = sessionManager.state
+
+    /** Command events not yet delivered; one coroutine at a time delivers them, in order. */
+    private val commandEventQueue = CommandEventQueue()
+
+    /**
+     * Delivers [event] after the ones before it. It used to start a coroutine per event: with a slow
+     * subscriber those piled up, each holding its event (a screen picture is up to 12,000
+     * characters), and they could arrive out of order. [CommandEventQueue] keeps the waiting ones
+     * small.
+     */
+    private fun queueCommandEvent(event: CommandExecutionEvent) {
+        if (commandEventQueue.offer(event)) coroutineScope.launch { deliverCommandEvents() }
+    }
+
+    private suspend fun deliverCommandEvents() {
+        var drained = false
+        try {
+            while (true) _commandExecutionEvents.emit(commandEventQueue.poll() ?: break)
+            drained = true
+        } finally {
+            // Stopped early (the scope was cancelled): a later event starts delivery again.
+            if (!drained) commandEventQueue.stopped()
+        }
+    }
 
     /**
      * For memory samples: the open sessions, and the output text they still hold (the current
@@ -283,6 +305,7 @@ class TerminalManager private constructor(
      * 切换到会话
      */
     fun switchToSession(sessionId: String) {
+        markAttached(sessionId)
         sessionManager.switchToSession(sessionId)
     }
 
@@ -291,6 +314,68 @@ class TerminalManager private constructor(
      */
     fun closeSession(sessionId: String) {
         sessionManager.closeSession(sessionId)
+    }
+
+    /** A one-run session before its run: its processes as (pid, start time). */
+    class SessionUseMark internal constructor(internal val processes: Set<Pair<Int, Long>>)
+
+    /**
+     * [sessionId], a session no command was sent to yet, as it is now, to close it once its one run
+     * is over ([closeSessionIfIdle]); null when it could never be told idle: SSH (the remote side is
+     * not here), chroot or su (root processes are not all visible), used or taken over already, or
+     * gone.
+     */
+    fun sessionUseMark(sessionId: String): SessionUseMark? {
+        val session = sessionManager.getSession(sessionId) ?: return null
+        if (session.terminalType != TerminalType.LOCAL || session.commandLifecycle.mayRunAsRoot) return null
+        if (!unused(session, null)) return null
+        val processes = session.pty?.sessionMembers() ?: return null
+        return SessionUseMark(processes)
+    }
+
+    /**
+     * Closes [sessionId] once its one run [commandId] is over: no other command was sent to it, it
+     * was not taken over, it is not shown, nothing runs or waits in it, and it has no process [mark]
+     * did not have (a server or other job the command left behind keeps it open). A run stopped
+     * before its command was sent leaves the session unused: it is closed as such.
+     * True when closed; false when only new processes keep it open (they may still be exiting);
+     * null when it never will be (gone, used otherwise or taken over).
+     */
+    fun closeSessionIfIdle(sessionId: String, mark: SessionUseMark, commandId: String): Boolean? {
+        val session = sessionManager.getSession(sessionId) ?: return null
+        if (unused(session, null)) return if (closeSessionIfUnused(sessionId)) true else null
+        if (!unused(session, commandId)) return null
+        // Read outside the lock (it takes a while): anything started meanwhile came through a
+        // command or input, which the check under the lock sees.
+        val processes = session.pty?.sessionMembers() ?: return null
+        if (!mark.processes.containsAll(processes)) return false
+        return if (sessionManager.closeSession(sessionId) { unused(it, commandId) }) true else null
+    }
+
+    /** Closes [sessionId] if no command was ever sent to it and no one took it over. */
+    fun closeSessionIfUnused(sessionId: String): Boolean =
+        sessionManager.closeSession(sessionId) { unused(it, null) }
+
+    /**
+     * [session] is not taken over or shown, nothing runs or waits in it, and the commands sent to it
+     * were none ([onlyCommand] null) or just [onlyCommand].
+     */
+    private fun unused(session: TerminalSessionData, onlyCommand: String?): Boolean = synchronized(session.commandLifecycle) {
+        val lifecycle = session.commandLifecycle
+        !lifecycle.closed && !lifecycle.attached &&
+            lifecycle.commandsSent == (if (onlyCommand == null) 0 else 1) &&
+            lifecycle.firstCommandId == onlyCommand &&
+            lifecycle.cancellingCommandId == null &&
+            terminalState.value.currentSessionId != session.id &&
+            !session.isInteractiveMode &&
+            session.currentExecutingCommand?.isExecuting != true &&
+            session.commandQueue.isEmpty()
+    }
+
+    /** Someone opened or used [sessionId] by hand: it is theirs now and never closed for being idle. */
+    private fun markAttached(sessionId: String?) {
+        val session = sessionId?.let { sessionManager.getSession(it) } ?: return
+        synchronized(session.commandLifecycle) { session.commandLifecycle.attached = true }
     }
 
     /** Close a session and wait until its current process has actually exited. */
@@ -351,11 +436,7 @@ class TerminalManager private constructor(
             val wasQueued = synchronized(original.commandLifecycle) {
                 val session = sessionManager.getSession(sessionId) ?: return@synchronized false
                 if (session.commandQueue.removeAll { it.id == commandId }) {
-                    coroutineScope.launch {
-                        _commandExecutionEvents.emit(CommandExecutionEvent(
-                            commandId, sessionId, "", true, "cancelled"
-                        ))
-                    }
+                    queueCommandEvent(CommandExecutionEvent(commandId, sessionId, "", true, "cancelled"))
                     true
                 } else {
                     false
@@ -521,6 +602,8 @@ class TerminalManager private constructor(
     suspend fun sendCommand(command: String, commandId: String? = null): String {
         val actualCommandId = commandId ?: UUID.randomUUID().toString()
         val session = sessionManager.getCurrentSession() ?: return actualCommandId
+        // Typed into the terminal shown to the user.
+        markAttached(session.id)
 
         // Allow input during initialization (e.g. password prompt) or interactive mode
         val isInitializing = session.initState != SessionInitState.READY
@@ -534,6 +617,7 @@ class TerminalManager private constructor(
         synchronized(session.commandLifecycle) {
             val session = sessionManager.getSession(session.id) ?: return actualCommandId
             if (session.commandLifecycle.closed) return actualCommandId
+            session.commandLifecycle.noteCommandSent(actualCommandId)
             if (session.currentExecutingCommand?.isExecuting == true || session.commandLifecycle.cancellingCommandId != null) {
                 // 有命令正在执行，将新命令加入队列
                 session.commandQueue.add(QueuedCommand(actualCommandId, command))
@@ -556,6 +640,7 @@ class TerminalManager private constructor(
         synchronized(original.commandLifecycle) {
             val session = sessionManager.getSession(sessionId) ?: error("Terminal session is closed")
             check(!session.commandLifecycle.closed) { "Terminal session is closed" }
+            session.commandLifecycle.noteCommandSent(actualCommandId)
             // Tool commands always queue; interactive keystrokes have their own input API.
             if (session.currentExecutingCommand?.isExecuting == true || session.commandLifecycle.cancellingCommandId != null) {
                 // 有命令正在执行，将新命令加入队列
@@ -621,6 +706,7 @@ class TerminalManager private constructor(
      * 发送输入
      */
     fun sendInput(input: String, sessionId: String? = sessionManager.getCurrentSession()?.id) {
+        markAttached(sessionId)
         coroutineScope.launch(Dispatchers.IO) {
             val session = sessionId?.let { sessionManager.getSession(it) } ?: return@launch
 
@@ -643,6 +729,7 @@ class TerminalManager private constructor(
      * 发送中断信号
      */
     fun sendInterruptSignal(sessionId: String? = sessionManager.getCurrentSession()?.id) {
+        markAttached(sessionId)
         coroutineScope.launch(Dispatchers.IO) {
             try {
                 val currentSession = sessionId?.let { sessionManager.getSession(it) }
@@ -683,10 +770,14 @@ class TerminalManager private constructor(
                     return@launch
                 }
                 val provider = getTerminalProvider(session.terminalType)
+                // The mode the start script was written with, read once: recorded and handed to the
+                // shell, so the two agree even if the script is rewritten meanwhile.
+                val chroot = scriptChroot ?: prefs.getBoolean("chroot_enabled", false)
+                session.commandLifecycle.mayRunAsRoot = chroot
 
                 // 启动终端会话
-                val result = if (session.automation && provider is LocalTerminalProvider) {
-                    provider.startAutomationSession(sessionId)
+                val result = if (provider is LocalTerminalProvider) {
+                    provider.startSession(sessionId, session.automation, chroot)
                 } else provider.startSession(sessionId)
                 val (terminalSession, pty) = result.getOrThrow()
                 sessionProviders[sessionId] = provider
@@ -1113,7 +1204,7 @@ class TerminalManager private constructor(
         }
     }
 
-    private fun generateStartScript(): String {
+    private fun generateStartScript(chroot: Boolean): String {
         val ubuntuName = UBUNTU_FILENAME.replace(Regex("-pd.*"), "")
         val tmpDir = File(filesDir, "tmp").absolutePath
         val binDir = binDir.absolutePath
@@ -1141,7 +1232,7 @@ class TerminalManager private constructor(
         export UBUNTU_PATH=$ubuntuPath
         export UBUNTU=$UBUNTU_FILENAME
         export UBUNTU_NAME=$ubuntuName
-        export USE_CHROOT=${if (prefs.getBoolean("chroot_enabled", false)) "1" else "0"}
+        export USE_CHROOT=${if (chroot) "1" else "0"}
         export OPERIT_UID=$(id -u)
         export OPERIT_GID=$(id -g)
         export OPERIT_GROUPS=$(id -G | tr ' ' ',')
@@ -1677,7 +1768,8 @@ $prootBindSetup
     }
 
     private fun writeStartScriptAtomically() {
-        val contents = generateStartScript().replace("\r\n", "\n").replace("\r", "\n")
+        val chroot = prefs.getBoolean("chroot_enabled", false)
+        val contents = generateStartScript(chroot).replace("\r\n", "\n").replace("\r", "\n")
         val target = File(filesDir, "common.sh")
         val staged = File.createTempFile("common.sh.", ".pending", filesDir)
         try {
@@ -1687,6 +1779,7 @@ $prootBindSetup
             }
             // Same-directory POSIX rename is atomic for readers that source common.sh directly.
             Os.rename(staged.absolutePath, target.absolutePath)
+            scriptChroot = chroot
         } finally {
             staged.delete()
         }
@@ -1723,14 +1816,12 @@ $prootBindSetup
         session.currentExecutingCommand = newCommandItem
 
         // 发出命令开始执行事件
-        coroutineScope.launch {
-            _commandExecutionEvents.emit(CommandExecutionEvent(
-                commandId = newCommandItem.id,
-                sessionId = session.id,
-                outputChunk = "",
-                isCompleted = false
-            ))
-        }
+        queueCommandEvent(CommandExecutionEvent(
+            commandId = newCommandItem.id,
+            sessionId = session.id,
+            outputChunk = "",
+            isCompleted = false
+        ))
     }
 
     fun prepareForMaintenance() {

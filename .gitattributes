@@ -1,0 +1,19 @@
+# Same rules as the main Orbit repo: text files use LF everywhere.
+* text=auto eol=lf
+
+# Windows scripts need CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+gradlew text eol=lf
+*.sh text eol=lf
+
+# Binary files: never converted.
+*.so -text
+*.xz -text
+*.ttf -text
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.webp -text
+*.jar -text
+*.zip -text

@@ -85,18 +85,23 @@ class LocalTerminalProvider(
     }
 
     override suspend fun startSession(sessionId: String): Result<Pair<TerminalSession, Pty>> {
-        return startSession(sessionId, automation = false)
+        return startSession(sessionId, automation = false, chroot = null)
     }
 
     suspend fun startAutomationSession(sessionId: String): Result<Pair<TerminalSession, Pty>> =
-        startSession(sessionId, automation = true)
+        startSession(sessionId, automation = true, chroot = null)
 
-    private suspend fun startSession(sessionId: String, automation: Boolean): Result<Pair<TerminalSession, Pty>> {
+    /**
+     * Starts a session in chroot mode or not as [chroot] says, whatever the shared start script was
+     * last written with; null follows the script.
+     */
+    suspend fun startSession(sessionId: String, automation: Boolean, chroot: Boolean?): Result<Pair<TerminalSession, Pty>> {
         return withContext(Dispatchers.IO) {
             try {
-                val command = buildVisibleSessionCommand()
+                val command = buildVisibleSessionCommand(chroot != null)
                 val env = buildEnvironment().toMutableMap().apply {
                     if (automation) put("OPERIT_AUTOMATION", "1")
+                    chroot?.let { put("OPERIT_SESSION_CHROOT", if (it) "1" else "0") }
                 }
 
                 Log.d(TAG, "Starting local terminal session with command: ${command.joinToString(" ")}")
@@ -547,9 +552,11 @@ class LocalTerminalProvider(
         }
     }
 
-    private fun buildVisibleSessionCommand(): Array<String> {
+    private fun buildVisibleSessionCommand(fixedChroot: Boolean): Array<String> {
         val bash = File(binDir, "bash").absolutePath
-        val startScript = "source \$HOME/common.sh && start_shell"
+        val startScript = if (fixedChroot) {
+            "source \$HOME/common.sh && export USE_CHROOT=\"\$OPERIT_SESSION_CHROOT\" && start_shell"
+        } else "source \$HOME/common.sh && start_shell"
         return lowPriority(arrayOf(bash, "-c", startScript))
     }
 

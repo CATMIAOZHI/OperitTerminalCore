@@ -23,6 +23,19 @@ data class QueuedCommand(
 class CommandLifecycle {
     @Volatile var closed = false
     var cancellingCommandId: String? = null
+    /** Commands sent to the session so far (run or queued). */
+    var commandsSent = 0
+    /** The id of the first command sent to the session. */
+    var firstCommandId: String? = null
+    /** Someone opened, typed into or interrupted the session: it is never closed for being idle. */
+    var attached = false
+    /** The session may have started in chroot mode, through su: its root processes are not all visible. */
+    @Volatile var mayRunAsRoot = false
+
+    /** Counts command [id] as sent; call under this lifecycle's lock. */
+    fun noteCommandSent(id: String) {
+        if (commandsSent++ == 0) firstCommandId = id
+    }
     val cancellationMutex = kotlinx.coroutines.sync.Mutex()
     val protocol = com.ai.assistance.operit.terminal.CommandProtocol()
     val outputFramer = com.ai.assistance.operit.terminal.TerminalOutputFramer()

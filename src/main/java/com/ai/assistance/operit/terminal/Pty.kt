@@ -36,6 +36,12 @@ open class Pty(
     suspend fun terminateSession(timeoutMs: Long): Boolean =
         sessionOwner?.let { terminatePtySession(it, timeoutMs) } ?: false
 
+    /**
+     * The live processes of this PTY's session on this device as (pid, start time); null when they
+     * cannot all be seen. For an SSH session these are only the local client's processes.
+     */
+    fun sessionMembers(): Set<Pair<Int, Long>>? = sessionOwner?.let(::ptySessionMembers)
+
     // 为本地终端提供的便利构造函数
     constructor(process: Process, masterFd: FileDescriptor, ptyMaster: Int) : this(
         process = process,

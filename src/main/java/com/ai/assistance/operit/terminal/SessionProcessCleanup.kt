@@ -14,11 +14,13 @@ internal data class SessionProcessIdentity(
     val state: String,
 )
 
+private val STAT_FIELD_SEPARATOR = Regex("\\s+")
+
 /** comm may contain spaces and parentheses; fields after its final ')' have fixed offsets. */
 internal fun parseSessionProcessStat(text: String): SessionProcessIdentity? = runCatching {
     val end = text.lastIndexOf(')')
     require(end > 0)
-    val fields = text.substring(end + 1).trim().split(Regex("\\s+"))
+    val fields = text.substring(end + 1).trim().split(STAT_FIELD_SEPARATOR)
     SessionProcessIdentity(
         text.substringBefore(' ').toInt(),
         fields[3].toInt(),
@@ -29,6 +31,29 @@ internal fun parseSessionProcessStat(text: String): SessionProcessIdentity? = ru
 
 internal fun readSessionProcess(pid: Int): SessionProcessIdentity? =
     runCatching { parseSessionProcessStat(File("/proc/$pid/stat").readText()) }.getOrNull()
+
+private fun processExecutable(pid: Int): String? = runCatching {
+    File("/proc/$pid/cmdline").readText().substringBefore('\u0000').substringAfterLast('/')
+}.getOrNull()
+
+/**
+ * The live processes in [owner]'s PTY session as (pid, start time), the owner included. Null when
+ * they cannot all be seen: the owner is gone or its pid was reused, or the session runs `su` (a root
+ * shell started through su lives outside this session). Only looks, never signals.
+ */
+internal fun ptySessionMembers(owner: SessionProcessIdentity): Set<Pair<Int, Long>>? {
+    val current = readSessionProcess(owner.pid) ?: return null
+    if (current.startTime != owner.startTime || current.state == "Z" || current.state == "X") return null
+    val entries = File("/proc").listFiles() ?: return null
+    val members = HashSet<Pair<Int, Long>>()
+    for (entry in entries) {
+        val member = entry.name.toIntOrNull()?.let(::readSessionProcess) ?: continue
+        if (member.sessionId != owner.sessionId || member.state == "Z" || member.state == "X") continue
+        if (processExecutable(member.pid) == "su") return null
+        members += member.pid to member.startTime
+    }
+    return members
+}
 
 /**
  * Only for retiring a PTY, never for continuing to use its shell.
@@ -66,12 +91,8 @@ internal suspend fun terminatePtySession(owner: SessionProcessIdentity, timeoutM
         }
     }
     val initial = members() ?: return false
-    initial.filter { member ->
-        val executable = runCatching {
-            File("/proc/${member.pid}/cmdline").readText().substringBefore('\u0000').substringAfterLast('/')
-        }.getOrNull()
-        executable in setOf("proot", "proot.bin", "libproot.so")
-    }.forEach { signal(it, OsConstants.SIGQUIT) }
+    initial.filter { processExecutable(it.pid) in setOf("proot", "proot.bin", "libproot.so") }
+        .forEach { signal(it, OsConstants.SIGQUIT) }
 
     val graceful = withTimeoutOrNull((timeoutMs / 2).coerceAtLeast(1)) {
         while (!allExited()) delay(25)

@@ -77,10 +77,18 @@ class SessionManager(private val terminalManager: TerminalManager) {
     /**
      * 关闭会话
      */
-    fun closeSession(sessionId: String): Boolean {
+    /**
+     * Closes [sessionId]; with [onlyIf], only when it holds, checked under the session's command
+     * lock, and only while the session is not the one shown (not even picked when another closed).
+     */
+    fun closeSession(sessionId: String, onlyIf: ((TerminalSessionData) -> Boolean)? = null): Boolean {
         val existing = getSession(sessionId) ?: return false
         val sessionToClose = synchronized(existing.commandLifecycle) {
-            val session = takeSession(sessionId) ?: return false
+            if (onlyIf != null) {
+                val current = getSession(sessionId) ?: return false
+                if (current.commandLifecycle.closed || !onlyIf(current)) return false
+            }
+            val session = takeSession(sessionId, requireNotCurrent = onlyIf != null) ?: return false
             terminalManager.finishClosedSession(session)
             session
         }
@@ -106,10 +114,11 @@ class SessionManager(private val terminalManager: TerminalManager) {
     }
 
     /** Atomically claim a visible session for closing so concurrent close callers are ordered. */
-    private fun takeSession(sessionId: String): TerminalSessionData? {
+    private fun takeSession(sessionId: String, requireNotCurrent: Boolean = false): TerminalSessionData? {
         while (true) {
             val currentState = _state.value
             val sessionToClose = currentState.sessions.find { it.id == sessionId } ?: return null
+            if (requireNotCurrent && currentState.currentSessionId == sessionId) return null
             val updatedSessions = currentState.sessions.filter { it.id != sessionId }
             val newCurrentSessionId = if (currentState.currentSessionId == sessionId) {
                 updatedSessions.firstOrNull()?.id

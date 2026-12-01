@@ -14,7 +14,11 @@ data class CommandExecutionEvent(
     val sessionExitCode: Int? = null,
     val screen: String? = null,
     /** [screen] was taken while a full-screen program held the display, so it is not in the output. */
-    val screenFullscreen: Boolean = false
+    val screenFullscreen: Boolean = false,
+    /** This completion's output was left out while it waited to be delivered; [outputChunk] says so. */
+    val outputCut: Boolean = false,
+    /** This completion's screen was left out while it waited to be delivered. */
+    val screenCut: Boolean = false,
 ) : Parcelable
 
 @Parcelize
