@@ -19,6 +19,13 @@ data class CommandExecutionEvent(
     val outputCut: Boolean = false,
     /** This completion's screen was left out while it waited to be delivered. */
     val screenCut: Boolean = false,
+    /** Length of this line (or the completed transcript) before shortening. */
+    val originalOutputChars: Long = 0,
+    /** Exact span of the generated omission notice, including its surrounding newlines. */
+    val noticeStart: Int = -1,
+    val noticeLength: Int = 0,
+    /** Length of a delivery-queue notice prepended for earlier lines that could not be delivered. */
+    val skippedPrefixLength: Int = 0,
 ) : Parcelable
 
 @Parcelize

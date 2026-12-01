@@ -14,26 +14,59 @@ internal data class SessionProcessIdentity(
     val state: String,
 )
 
-private val STAT_FIELD_SEPARATOR = Regex("\\s+")
-
 /** comm may contain spaces and parentheses; fields after its final ')' have fixed offsets. */
-internal fun parseSessionProcessStat(text: String): SessionProcessIdentity? = runCatching {
-    val end = text.lastIndexOf(')')
-    require(end > 0)
-    val fields = text.substring(end + 1).trim().split(STAT_FIELD_SEPARATOR)
-    SessionProcessIdentity(
-        text.substringBefore(' ').toInt(),
-        fields[3].toInt(),
-        fields[19].toLong(),
-        fields[0],
-    )
+internal fun parseSessionProcessStat(text: String): SessionProcessIdentity? {
+    var cursor = text.lastIndexOf(')')
+    if (cursor <= 0) return null
+    val pid = text.substringBefore(' ').toIntOrNull() ?: return null
+    cursor++
+    var state = ""
+    var sid = 0
+    for (field in 0..19) {
+        while (cursor < text.length && text[cursor].isWhitespace()) cursor++
+        val start = cursor
+        while (cursor < text.length && !text[cursor].isWhitespace()) cursor++
+        if (cursor == start) return null
+        when (field) {
+            0 -> state = text.substring(start, cursor)
+            3 -> sid = text.substring(start, cursor).toIntOrNull() ?: return null
+            19 -> return SessionProcessIdentity(pid, sid, text.substring(start, cursor).toLongOrNull() ?: return null, state)
+        }
+    }
+    return null
+}
+
+private class ProcReader {
+    private val scratch = ByteArray(1024)
+
+    fun text(file: File): String = file.inputStream().use { input ->
+        var used = 0
+        while (used < scratch.size) {
+            val count = input.read(scratch, used, scratch.size - used)
+            if (count < 0) return@use String(scratch, 0, used, Charsets.UTF_8)
+            used += count
+        }
+        val rest = java.io.ByteArrayOutputStream()
+        rest.write(scratch)
+        while (true) {
+            val count = input.read(scratch)
+            if (count < 0) break
+            rest.write(scratch, 0, count)
+        }
+        rest.toString("UTF-8")
+    }
+}
+
+private val procReader = ThreadLocal.withInitial { ProcReader() }
+
+internal fun readSessionProcess(pid: Int): SessionProcessIdentity? = readSessionStat(File("/proc/$pid/stat"))
+
+internal fun readSessionStat(file: File): SessionProcessIdentity? = runCatching {
+    parseSessionProcessStat(checkNotNull(procReader.get()).text(file))
 }.getOrNull()
 
-internal fun readSessionProcess(pid: Int): SessionProcessIdentity? =
-    runCatching { parseSessionProcessStat(File("/proc/$pid/stat").readText()) }.getOrNull()
-
 private fun processExecutable(pid: Int): String? = runCatching {
-    File("/proc/$pid/cmdline").readText().substringBefore('\u0000').substringAfterLast('/')
+    checkNotNull(procReader.get()).text(File("/proc/$pid/cmdline")).substringBefore('\u0000').substringAfterLast('/')
 }.getOrNull()
 
 /**

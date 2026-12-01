@@ -15,6 +15,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
@@ -22,10 +24,24 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+/** A command ahead of us may retire its shell while we wait for the command lock. */
+internal suspend fun <S, R : Any> withRegisteredHiddenShell(
+    acquire: suspend () -> S,
+    mutex: (S) -> Mutex,
+    current: (S) -> Boolean,
+    run: suspend (S) -> R,
+): R {
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val shell = acquire()
+        val result = mutex(shell).withLock { if (current(shell)) run(shell) else null }
+        if (result != null) return result
+    }
+}
 
 /**
  * 本地终端提供者
@@ -138,64 +154,67 @@ class LocalTerminalProvider(
         timeoutMs: Long,
         quiet: Boolean
     ): HiddenExecResult {
-        val shell =
-            try {
-                getOrCreateHiddenExecShell(executorKey)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to prepare hidden exec shell: $executorKey", e)
-                return HiddenExecResult(
-                    output = "",
-                    exitCode = -1,
-                    state = HiddenExecResult.State.SHELL_START_FAILED,
-                    error = e.message ?: "Failed to prepare hidden exec shell"
-                )
-            }
-
+        var timedOut: HiddenExecResult? = null
+        val startedAt = android.os.SystemClock.elapsedRealtime()
         return try {
             withTimeout(timeoutMs) {
-                shell.mutex.withLock {
+                withRegisteredHiddenShell(
+                    acquire = { withContext(Dispatchers.IO) { getOrCreateHiddenExecShell(executorKey) } },
+                    mutex = { it.mutex },
+                    current = { hiddenExecShells[executorKey] === it && it.process.isAlive },
+                ) { shell ->
+                    currentCoroutineContext().ensureActive()
+                    if (android.os.SystemClock.elapsedRealtime() - startedAt >= timeoutMs) throw HiddenDeadlineExceeded()
                     val token = UUID.randomUUID().toString()
                     Log.d(TAG, "Hidden exec command started: key=$executorKey token=$token timeoutMs=$timeoutMs" +
                         if (quiet) "" else " command=${command.lineSequence().firstOrNull().orEmpty().take(200)}")
                     val wrappedCommand = buildHiddenExecEnvelope(command, token)
                     // What came back for this command so far, so a cancel can find its process group.
-                    val seen = StringBuilder()
-                    try {
-                        withContext(Dispatchers.IO) {
+                    val output = HiddenCommandOutput(token)
+                    exchangeHiddenCommand(
+                        write = {
                             shell.writer.write(wrappedCommand)
                             shell.writer.flush()
+                        },
+                        read = {
+                            val remaining = timeoutMs - (android.os.SystemClock.elapsedRealtime() - startedAt)
+                            val end = readHiddenChunks(shell.outputChannel, remaining) { chunk ->
+                                if (!quiet) logHiddenExecChunk(shell.key, token, chunk)
+                                output.feed(chunk)
+                                output.done
+                            }
+                            when (end) {
+                                HiddenReadEnd.MARKER -> output.result()
+                                HiddenReadEnd.DEADLINE -> throw HiddenDeadlineExceeded()
+                                HiddenReadEnd.EOF -> output.result(HiddenExecResult.State.PROCESS_EXITED, "Hidden exec shell exited before completion")
+                            }
+                        },
+                        abort = { e ->
+                            try {
+                                stopCancelled(shell, output)
+                                if (e is TimeoutCancellationException || e is HiddenDeadlineExceeded) {
+                                    timedOut = output.result(HiddenExecResult.State.TIMEOUT, "Hidden exec command timed out after ${timeoutMs}ms")
+                                }
+                            } finally {
+                                closeHiddenExecShell(executorKey, shell)
+                            }
                         }
-                        collectHiddenExecResult(shell, token, timeoutMs, quiet, seen)
-                    } catch (e: CancellationException) {
-                        // Given up (the caller, or the time limit) once the command may have started: it runs
-                        // in its own process group, so stop that group too.
-                        // One non-cancellable block, so the close still runs after the stop returns here.
-                        withContext(NonCancellable) {
-                            stopCancelled(shell, token, seen)
-                            // Closed here, still holding its lock, so a later command never gets this shell.
-                            closeHiddenExecShell(executorKey, shell)
-                        }
-                        throw e
-                    }
+                    )
                 }
             }
-        } catch (e: TimeoutCancellationException) {
-            hiddenExecScope.launch {
-                closeHiddenExecShell(executorKey, shell)
-            }
-            HiddenExecResult(
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (e !is TimeoutCancellationException && e !is HiddenDeadlineExceeded) throw e
+            timedOut ?: HiddenExecResult(
                 output = "",
                 exitCode = -1,
                 state = HiddenExecResult.State.TIMEOUT,
                 error = "Hidden exec command timed out after ${timeoutMs}ms"
             )
-        } catch (e: CancellationException) {
-            // The caller was cancelled; a started command and its shell were stopped above.
-            throw e
+        } catch (e: HiddenShellStartFailure) {
+            Log.e(TAG, "Failed to prepare hidden exec shell: $executorKey", e)
+            HiddenExecResult("", -1, HiddenExecResult.State.SHELL_START_FAILED, e.message ?: "Failed to prepare hidden exec shell")
         } catch (e: Exception) {
-            hiddenExecScope.launch {
-                closeHiddenExecShell(executorKey, shell)
-            }
             Log.e(TAG, "Failed to execute hidden command in shell: $executorKey", e)
             HiddenExecResult(
                 output = "",
@@ -223,7 +242,6 @@ class LocalTerminalProvider(
             if (existing.process.isAlive) {
                 return existing
             }
-            closeHiddenExecShell(executorKey)
         }
 
         return hiddenExecShellMutex.withLock {
@@ -231,28 +249,32 @@ class LocalTerminalProvider(
                 if (existing.process.isAlive) {
                     return@withLock existing
                 }
-                closeHiddenExecShell(executorKey)
+                closeHiddenExecShell(executorKey, existing)
             }
 
-            val created = createHiddenExecShell(executorKey)
+            val created = try {
+                createHiddenExecShell(executorKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw HiddenShellStartFailure(e)
+            }
             hiddenExecShells[executorKey] = created
             created
         }
     }
 
     private suspend fun createHiddenExecShell(executorKey: String): HiddenExecShell {
-        val process =
-            withContext(Dispatchers.IO) {
-                buildProcessBuilder(
-                    command = buildHiddenExecStartupCommand(),
-                    redirectErrorStream = true
-                ).start()
-            }
-        val outputChannel = Channel<String>(Channel.UNLIMITED)
+        // Called on IO. Keep ownership across startup and readiness even if a deadline expires.
+        val process = buildProcessBuilder(
+            command = buildHiddenExecStartupCommand(),
+            redirectErrorStream = true
+        ).start()
+        val outputChannel = Channel<String>(16)
         val readJob =
             hiddenExecScope.launch {
-                val input = process.inputStream
-                val buffer = ByteArray(4096)
+                val input = process.inputStream.reader(Charsets.UTF_8)
+                val buffer = CharArray(4096)
                 try {
                     while (isActive) {
                         val count = input.read(buffer)
@@ -260,7 +282,7 @@ class LocalTerminalProvider(
                             break
                         }
                         if (count > 0) {
-                            outputChannel.send(String(buffer, 0, count, Charsets.UTF_8))
+                            outputChannel.send(String(buffer, 0, count))
                         }
                     }
                 } catch (e: Exception) {
@@ -268,6 +290,7 @@ class LocalTerminalProvider(
                         Log.e(TAG, "Hidden exec reader failed for $executorKey", e)
                     }
                 } finally {
+                    runCatching { input.close() }
                     outputChannel.close()
                 }
             }
@@ -281,12 +304,13 @@ class LocalTerminalProvider(
                 readJob = readJob
             )
 
-        val readyResult = awaitHiddenExecReady(shell)
-        if (!readyResult.isOk) {
-            closeHiddenExecShell(executorKey)
-            throw IllegalStateException(
-                readyResult.error.ifBlank { "Hidden exec shell did not become ready" }
-            )
+        try {
+            val readyResult = awaitHiddenExecReady(shell)
+            check(readyResult.isOk) { readyResult.error.ifBlank { "Hidden exec shell did not become ready" } }
+        } catch (error: Throwable) {
+            // The shell is not in the reuse map until initialization succeeds.
+            withContext(NonCancellable) { closeHiddenShellResources(shell) }
+            throw error
         }
 
         Log.d(TAG, "Created hidden exec shell: $executorKey")
@@ -294,247 +318,64 @@ class LocalTerminalProvider(
     }
 
     private suspend fun awaitHiddenExecReady(shell: HiddenExecShell): HiddenExecResult {
-        return try {
-            val rawOutput: String =
-                withTimeout(30000L) {
-                    val builder = StringBuilder()
-                    while (true) {
-                        val chunk =
-                            shell.outputChannel.receiveCatching().getOrNull()
-                                ?: break
-                        logHiddenExecChunk(shell.key, "ready", chunk)
-                        builder.append(chunk)
-                        if (builder.indexOf(READY_MARKER) >= 0) {
-                            break
-                        }
-                    }
-                    builder.toString()
-                }
-
-            if (rawOutput.contains(READY_MARKER)) {
-                HiddenExecResult(output = "", exitCode = 0)
-            } else if (!shell.process.isAlive) {
-                HiddenExecResult(
-                    output = "",
-                    exitCode = -1,
-                    state = HiddenExecResult.State.PROCESS_EXITED,
-                    error = "Hidden exec shell exited before ready",
-                    rawOutputPreview = rawOutput.takeLast(1200)
-                )
-            } else {
-                HiddenExecResult(
-                    output = "",
-                    exitCode = -1,
-                    state = HiddenExecResult.State.SHELL_NOT_READY,
-                    error = "Hidden exec shell did not emit ready marker",
-                    rawOutputPreview = rawOutput.takeLast(1200)
-                )
-            }
-        } catch (e: TimeoutCancellationException) {
+        val builder = StringBuilder()
+        val end = readHiddenChunks(shell.outputChannel, 30_000L) { chunk ->
+            logHiddenExecChunk(shell.key, "ready", chunk)
+            builder.append(chunk)
+            val ready = builder.indexOf(READY_MARKER) >= 0
+            if (builder.length > 1200) builder.delete(0, builder.length - 1200)
+            ready
+        }
+        val rawOutput = builder.toString()
+        return if (end == HiddenReadEnd.DEADLINE) {
+            HiddenExecResult("", -1, HiddenExecResult.State.TIMEOUT, "Timed out while waiting for hidden exec shell")
+        } else if (end == HiddenReadEnd.MARKER) {
+            HiddenExecResult(output = "", exitCode = 0)
+        } else if (!shell.process.isAlive) {
             HiddenExecResult(
                 output = "",
                 exitCode = -1,
-                state = HiddenExecResult.State.TIMEOUT,
-                error = "Timed out while waiting for hidden exec shell to become ready"
-            )
-        }
-    }
-
-    private suspend fun collectHiddenExecResult(
-        shell: HiddenExecShell,
-        token: String,
-        timeoutMs: Long,
-        quiet: Boolean = false,
-        builder: StringBuilder = StringBuilder()
-    ): HiddenExecResult {
-        val endMarkerPrefix = "$END_MARKER_PREFIX$token:"
-        val deadline = System.currentTimeMillis() + timeoutMs
-
-        while (System.currentTimeMillis() < deadline) {
-            val chunk =
-                withTimeoutOrNull((deadline - System.currentTimeMillis()).coerceAtLeast(1L)) {
-                    shell.outputChannel.receiveCatching().getOrNull()
-                } ?: break
-            if (!quiet) logHiddenExecChunk(shell.key, token, chunk)
-            builder.append(chunk)
-            if (builder.indexOf(endMarkerPrefix) >= 0) {
-                break
-            }
-        }
-
-        val rawOutput = builder.toString()
-        if (rawOutput.indexOf(endMarkerPrefix) >= 0) {
-            return parseHiddenExecOutput(rawOutput, token)
-        }
-
-        if (!shell.process.isAlive) {
-            return HiddenExecResult(
-                output = "",
-                exitCode = -1,
                 state = HiddenExecResult.State.PROCESS_EXITED,
-                error = "Hidden exec shell exited while executing command",
+                error = "Hidden exec shell exited before ready",
                 rawOutputPreview = rawOutput.takeLast(1200)
             )
-        }
-
-        cancelHiddenExecCommand(rawOutput, token)
-        return HiddenExecResult(
-            output = extractHiddenExecOutput(rawOutput, token),
-            exitCode = -1,
-            state = HiddenExecResult.State.TIMEOUT,
-            error = "Hidden exec command timed out after ${timeoutMs}ms",
-            rawOutputPreview = rawOutput.takeLast(1200)
-        )
-    }
-
-    private fun parseHiddenExecOutput(
-        rawOutput: String,
-        token: String
-    ): HiddenExecResult {
-        val beginMarker = "$BEGIN_MARKER_PREFIX$token"
-        val endMarkerPrefix = "$END_MARKER_PREFIX$token:"
-        val beginIndex = rawOutput.indexOf(beginMarker)
-        if (beginIndex < 0) {
-            return HiddenExecResult(
+        } else {
+            HiddenExecResult(
                 output = "",
                 exitCode = -1,
-                state = HiddenExecResult.State.MISSING_BEGIN_MARKER,
-                error = "Hidden exec output missing begin marker",
+                state = HiddenExecResult.State.SHELL_NOT_READY,
+                error = "Hidden exec shell did not emit ready marker",
                 rawOutputPreview = rawOutput.takeLast(1200)
             )
         }
-
-        val payloadStart = beginIndex + beginMarker.length
-        val endIndex = rawOutput.indexOf(endMarkerPrefix, payloadStart)
-        if (endIndex < 0) {
-            return HiddenExecResult(
-                output = "",
-                exitCode = -1,
-                state = HiddenExecResult.State.MISSING_END_MARKER,
-                error = "Hidden exec output missing end marker",
-                rawOutputPreview = rawOutput.takeLast(1200)
-            )
-        }
-
-        val commandOutput = extractHiddenExecOutput(rawOutput, token)
-
-        val exitCodeText =
-            rawOutput
-                .substring(endIndex + endMarkerPrefix.length)
-                .lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotBlank() }
-                ?: return HiddenExecResult(
-                    output = commandOutput,
-                    exitCode = -1,
-                    state = HiddenExecResult.State.INVALID_EXIT_CODE,
-                    error = "Hidden exec output missing exit code",
-                    rawOutputPreview = rawOutput.takeLast(1200)
-                )
-
-        val exitCode =
-            exitCodeText.toIntOrNull()
-                ?: return HiddenExecResult(
-                    output = commandOutput,
-                    exitCode = -1,
-                    state = HiddenExecResult.State.INVALID_EXIT_CODE,
-                    error = "Invalid hidden exec exit code: $exitCodeText",
-                    rawOutputPreview = rawOutput.takeLast(1200)
-                )
-
-        return HiddenExecResult(
-            output = commandOutput,
-            exitCode = exitCode
-        )
     }
 
-    private suspend fun collectHiddenExecTimeoutOutput(
-        shell: HiddenExecShell,
-        token: String,
-        initialRawOutput: String
-    ): String {
-        val endMarkerPrefix = "$END_MARKER_PREFIX$token:"
-        val builder = StringBuilder(initialRawOutput)
-        withTimeoutOrNull(HIDDEN_EXEC_CANCEL_SETTLE_TIMEOUT_MS) {
-            while (builder.indexOf(endMarkerPrefix) < 0) {
-                val chunk =
-                    shell.outputChannel.receiveCatching().getOrNull()
-                        ?: break
-                builder.append(chunk)
-            }
-        }
-        return builder.toString()
-    }
-
-    /**
-     * After a cancel: waits a little for the command's process id (or its end) and stops its process
-     * group, which `setsid` keeps apart from the hidden shell. [seen] is what was read so far.
-     */
-    private suspend fun stopCancelled(shell: HiddenExecShell, token: String, seen: StringBuilder) =
+    private suspend fun stopCancelled(shell: HiddenExecShell, output: HiddenCommandOutput) =
         withContext(NonCancellable + Dispatchers.IO) {
-            val endMarkerPrefix = "$END_MARKER_PREFIX$token:"
-            val pidMarker = "$PID_MARKER_PREFIX$token:"
-            // The whole line, so a number cut between two reads is not taken for another process.
-            fun pidReady(): Boolean {
-                val at = seen.indexOf(pidMarker)
-                return at >= 0 && seen.indexOf("\n", at + pidMarker.length) >= 0
-            }
-            withTimeoutOrNull(HIDDEN_EXEC_CANCEL_SETTLE_TIMEOUT_MS) {
-                while (!pidReady() && seen.indexOf(endMarkerPrefix) < 0) {
-                    seen.append(shell.outputChannel.receiveCatching().getOrNull() ?: break)
+            if (output.pid == null && !output.done) {
+                readHiddenChunks(shell.outputChannel, HIDDEN_EXEC_CANCEL_SETTLE_TIMEOUT_MS) { chunk ->
+                    output.feed(chunk)
+                    output.pid != null || output.done
                 }
             }
-            if (seen.indexOf(endMarkerPrefix) < 0 && pidReady()) cancelHiddenExecCommand(seen.toString(), token)
+            if (!output.done) output.pid?.let(::cancelHiddenExecCommand)
         }
 
-    private fun cancelHiddenExecCommand(rawOutput: String, token: String) {
-        val pid = extractHiddenExecPid(rawOutput, token) ?: return
+    private class HiddenDeadlineExceeded : CancellationException("Hidden command deadline exceeded")
+    private class HiddenShellStartFailure(cause: Exception) : Exception(cause.message, cause)
+
+    private fun cancelHiddenExecCommand(pid: Int) {
         runCatching {
-            Os.kill((-pid).toInt(), OsConstants.SIGTERM)
+            Os.kill(-pid, OsConstants.SIGTERM)
         }.onFailure { error ->
             Log.w(TAG, "Failed to send SIGTERM to hidden exec process group $pid", error)
         }
         Thread.sleep(100)
         runCatching {
-            Os.kill((-pid).toInt(), OsConstants.SIGKILL)
+            Os.kill(-pid, OsConstants.SIGKILL)
         }.onFailure { error ->
             Log.w(TAG, "Failed to send SIGKILL to hidden exec process group $pid", error)
         }
-    }
-
-    private fun extractHiddenExecPid(rawOutput: String, token: String): Long? {
-        val pidMarkerPrefix = "$PID_MARKER_PREFIX$token:"
-        val markerIndex = rawOutput.indexOf(pidMarkerPrefix)
-        if (markerIndex < 0) {
-            return null
-        }
-        val pidText =
-            rawOutput
-                .substring(markerIndex + pidMarkerPrefix.length)
-                .lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() }
-        return pidText?.toLongOrNull()
-    }
-
-    private fun extractHiddenExecOutput(rawOutput: String, token: String): String {
-        val beginMarker = "$BEGIN_MARKER_PREFIX$token"
-        val beginIndex = rawOutput.indexOf(beginMarker)
-        if (beginIndex < 0) {
-            return ""
-        }
-        val payloadStart = beginIndex + beginMarker.length
-        val endMarkerPrefix = "$END_MARKER_PREFIX$token:"
-        val endIndex = rawOutput.indexOf(endMarkerPrefix, payloadStart).let { index ->
-            if (index >= 0) index else rawOutput.length
-        }
-        return rawOutput
-            .substring(payloadStart, endIndex)
-            .lineSequence()
-            .filterNot { it.startsWith("$PID_MARKER_PREFIX$token:") }
-            .joinToString("\n")
-            .trimStart('\n', '\r')
-            .trimEnd('\n', '\r')
     }
 
     /** With [only], closes that shell and only while it is still the one in use for [executorKey]. */
@@ -542,14 +383,17 @@ class LocalTerminalProvider(
         val removed = if (only == null) hiddenExecShells.remove(executorKey)
             else only.takeIf { hiddenExecShells.remove(executorKey, it) }
         removed?.let { shell ->
-            withContext(Dispatchers.IO) {
-                runCatching { shell.writer.close() }
-                runCatching { shell.process.destroy() }
-                runCatching { shell.readJob.cancel() }
-                runCatching { shell.outputChannel.close() }
-            }
+            closeHiddenShellResources(shell)
             Log.d(TAG, "Closed hidden exec shell: $executorKey")
         }
+    }
+
+    private suspend fun closeHiddenShellResources(shell: HiddenExecShell) = withContext(Dispatchers.IO) {
+        runCatching { shell.process.destroy() }
+        shell.readJob.cancel()
+        shell.outputChannel.close()
+        runCatching { shell.writer.close() }
+        Unit
     }
 
     private fun buildVisibleSessionCommand(fixedChroot: Boolean): Array<String> {

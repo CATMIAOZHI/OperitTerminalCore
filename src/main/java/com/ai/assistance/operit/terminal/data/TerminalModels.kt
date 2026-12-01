@@ -1,6 +1,6 @@
 package com.ai.assistance.operit.terminal.data
 
-import androidx.compose.runtime.mutableStateListOf
+import com.ai.assistance.operit.terminal.BoundedTerminalOutput
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -59,7 +59,39 @@ class CommandHistoryItem(
     private var _output by mutableStateOf(output)
     private var _isExecuting by mutableStateOf(isExecuting)
     
-    val outputPages = mutableStateListOf<String>()
+    val completedOutput = BoundedTerminalOutput()
+    private var completedPage = false
+    internal var currentLineOmitted = 0L
+    internal var currentLineHeadLength = 0
+    private data class Gap(val offset: Int, val count: Long)
+    private var pageGaps: MutableList<Gap>? = null
+    internal val hasPageGap: Boolean get() = !pageGaps.isNullOrEmpty()
+
+    internal fun appendCurrentLine(page: StringBuilder, text: String, replaceLastLine: Boolean = false) {
+        if (replaceLastLine) {
+            val start = page.lastIndexOf('\n') + 1
+            page.setLength(start)
+            pageGaps?.removeAll { it.offset >= start }
+        }
+        if (currentLineOmitted > 0 && currentLineHeadLength <= text.length) {
+            val gaps = pageGaps ?: mutableListOf<Gap>().also { pageGaps = it }
+            gaps.add(Gap(page.length + currentLineHeadLength, currentLineOmitted))
+        }
+        page.append(text)
+    }
+
+    fun appendOutputPage(text: CharSequence) {
+        if (completedPage) completedOutput.append("\n")
+        var start = 0
+        pageGaps?.forEach { gap ->
+            completedOutput.append(text, start, gap.offset)
+            completedOutput.appendGap(gap.count)
+            start = gap.offset
+        }
+        completedOutput.append(text, start)
+        pageGaps = null
+        completedPage = true
+    }
     
     // 为AIDL序列化提供稳定的getter
     val prompt: String get() = _prompt
@@ -112,7 +144,7 @@ data class TerminalSessionData(
     val sessionWriter: OutputStreamWriter? = null,
     val currentDirectory: String = "$ ",
     @Transient val currentCommandOutput: StringBuilder = StringBuilder(),
-    @Transient val rawBuffer: StringBuilder = StringBuilder(),
+    @Transient val rawBuffer: BoundedTerminalOutput = BoundedTerminalOutput(),
     val isWaitingForInteractiveInput: Boolean = false,
     val lastInteractivePrompt: String = "",
     val isInteractiveMode: Boolean = false,

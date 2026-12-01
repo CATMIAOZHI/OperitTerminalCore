@@ -86,6 +86,8 @@ class TerminalManager private constructor(
     private val sessionProcesses = ConcurrentHashMap<String, Process>()
     private val sessionStartups = ConcurrentHashMap<String, CompletableDeferred<Process?>>()
     private val processReapJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val localPtys = ConcurrentHashMap<String, Pty>()
+    private val groupCloseJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     /** Optional host logger. Lifecycle diagnostics contain IDs, never commands or output. */
     @Volatile var lifecycleLogger: ((String, Throwable?) -> Unit)? = null
 
@@ -102,6 +104,7 @@ class TerminalManager private constructor(
     // 核心组件
     private val sessionManager = SessionManager(this)
     private val outputProcessor = OutputProcessor(
+        omissionNotice = { count -> context.getString(R.string.terminal_omitted_characters, count) },
         onCommandExecutionEvent = { event -> queueCommandEvent(event) },
         onDirectoryChangeEvent = { event ->
             coroutineScope.launch {
@@ -175,7 +178,7 @@ class TerminalManager private constructor(
                 if (session.commandLifecycle.closed) return@synchronized
                 open++
                 val item = session.currentExecutingCommand
-                chars += (item?.outputPages?.toList()?.sumOf { it.length.toLong() } ?: 0L) + (item?.output?.length ?: 0) +
+                chars += (item?.completedOutput?.length?.toLong() ?: 0L) + (item?.output?.length ?: 0) +
                     session.currentCommandOutput.length + session.rawBuffer.length
             }
         }
@@ -402,6 +405,7 @@ class TerminalManager private constructor(
         val terminated = withContext(Dispatchers.IO + NonCancellable) {
             withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
                 val process = publishedProcess ?: startup?.await() ?: sessionProcesses[sessionId]
+                groupCloseJobs[sessionId]?.join()
                 process?.destroy()
                 while (process?.isAlive == true) delay(25L)
                 if (process != null) {
@@ -469,12 +473,7 @@ class TerminalManager private constructor(
                 } == true
                 if (!settled) {
                     // Keep admission/queue advancement blocked throughout process teardown.
-                    val pty = sessionManager.getSession(sessionId)?.pty
-                    val cleaned = runCatching { pty?.terminateSession(2_000L) == true }
-                        .onFailure { Log.w(TAG, "Session process cleanup failed: $sessionId", it) }
-                        .getOrDefault(false)
-                    if (!cleaned) Log.w(TAG, "Session process cleanup incomplete: $sessionId")
-                    closeSessionAndAwait(sessionId, 2_000L)
+                    closeSessionAndAwait(sessionId, 4_000L)
                 } else {
                     synchronized(original.commandLifecycle) {
                         original.commandLifecycle.cancellingCommandId = null
@@ -781,17 +780,14 @@ class TerminalManager private constructor(
                 } else provider.startSession(sessionId)
                 val (terminalSession, pty) = result.getOrThrow()
                 sessionProviders[sessionId] = provider
+                if (provider is LocalTerminalProvider) localPtys[sessionId] = pty
                 sessionProcesses[sessionId] = terminalSession.process
-                startup.complete(terminalSession.process)
                 if (closingSessions.contains(sessionId) || sessionManager.getSession(sessionId) == null) {
-                    try {
-                        provider.closeSession(sessionId)
-                    } finally {
-                        destroyAndReapSessionProcess(sessionId, terminalSession.process)
-                    }
-                    closingSessions.remove(sessionId)
+                    closeTerminalSession(sessionId)
+                    startup.complete(terminalSession.process)
                     return@launch
                 }
+                startup.complete(terminalSession.process)
                 val sessionWriter = terminalSession.stdin.writer()
 
                 // 启动读取协程
@@ -920,15 +916,13 @@ class TerminalManager private constructor(
     private suspend fun retireTerminalOutput(sessionId: String, pty: Pty) =
         withContext(NonCancellable) {
             try {
-                val cleaned = pty.terminateSession(2_000L)
-                logLifecycle("session=$sessionId processCleanup=$cleaned")
-            } catch (error: Exception) {
-                logLifecycle("session=$sessionId processCleanupFailed", error)
+                closeTerminalSession(sessionId)
+                groupCloseJobs[sessionId]?.join()
             } finally {
-                // Closing only the leader does not release a reader held by descendants.
                 runCatching { pty.destroy() }
                     .onFailure { logLifecycle("session=$sessionId outputCloseFailed", it) }
-                closeTerminalSession(sessionId)
+                sessionManager.releaseExitedSession(sessionId)
+                onSessionClosed(sessionId)
                 closingSessions.remove(sessionId)
             }
         }
@@ -1742,11 +1736,35 @@ $prootBindSetup
         """.trimIndent()
     }
 
-    fun closeTerminalSession(sessionId: String) {
+    fun closeTerminalSession(sessionId: String, localPty: Pty? = null) {
+        val pty = localPty ?: localPtys[sessionId]
+        if (pty == null) {
+            if (!groupCloseJobs.containsKey(sessionId)) closeTerminalProcess(sessionId)
+            return
+        }
+        closingSessions.add(sessionId)
+        val job = coroutineScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                val retired = pty.terminateSession(2_000L)
+                logLifecycle("session=$sessionId processCleanup=$retired")
+            } finally {
+                runCatching { pty.destroy() }
+                closeTerminalProcess(sessionId)
+                localPtys.remove(sessionId, pty)
+                closingSessions.remove(sessionId)
+            }
+        }
+        if (groupCloseJobs.putIfAbsent(sessionId, job) == null) {
+            job.invokeOnCompletion { groupCloseJobs.remove(sessionId, job) }
+            job.start()
+        } else job.cancel()
+    }
+
+    private fun closeTerminalProcess(sessionId: String) {
         sessionManager.getSession(sessionId)?.exitJob?.cancel()
         synchronized(inputQueues) { inputQueues.remove(sessionId) }?.close()
         logLifecycle("session=$sessionId closing")
-        closingSessions.add(sessionId)
+        if (sessionStartups.containsKey(sessionId)) closingSessions.add(sessionId)
         sessionProcesses[sessionId]?.let { process ->
             destroyAndReapSessionProcess(sessionId, process)
         }
@@ -1846,6 +1864,9 @@ $prootBindSetup
             closeTerminalSession(sessionId)
         }
         sessionManager.cleanup()
+        kotlinx.coroutines.runBlocking {
+            groupCloseJobs.values.toList().forEach { it.join() }
+        }
         Log.d(TAG, "Prepared terminal manager for maintenance.")
     }
 

@@ -2,10 +2,13 @@ package com.ai.assistance.operit.terminal.view.domain
 
 import android.util.Log
 import com.ai.assistance.operit.terminal.CommandExecutionEvent
+import com.ai.assistance.operit.terminal.TerminalOutputPreview
+import com.ai.assistance.operit.terminal.terminalOmissionNotice
 import com.ai.assistance.operit.terminal.SessionDirectoryEvent
 import com.ai.assistance.operit.terminal.SessionManager
 import com.ai.assistance.operit.terminal.data.SessionInitState
 import com.ai.assistance.operit.terminal.data.TerminalSessionData
+import com.ai.assistance.operit.terminal.data.CommandHistoryItem
 import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiUtils
 
 /**
@@ -23,17 +26,18 @@ private data class SessionProcessingState(
 class OutputProcessor(
     private val onCommandExecutionEvent: (CommandExecutionEvent) -> Unit = {},
     private val onDirectoryChangeEvent: (SessionDirectoryEvent) -> Unit = {},
-    private val onCommandCompleted: (String) -> Unit = {}
+    private val onCommandCompleted: (String) -> Unit = {},
+    private val omissionNotice: (Long) -> String = ::terminalOmissionNotice
 ) {
 
-    private val sessionStates = mutableMapOf<String, SessionProcessingState>()
+    private val sessionStates = java.util.concurrent.ConcurrentHashMap<String, SessionProcessingState>()
 
     companion object {
         private const val TAG = "OutputProcessor"
         private const val MAX_LINES_PER_HISTORY_ITEM = 10
 
-        private const val MAX_RAW_BUFFER_CHARS = 256 * 1024
-        private const val MAX_OUTPUT_PAGES_PER_COMMAND = 100
+        private const val PROMPT_PROBE_CHARS = 2048
+        private const val OUTPUT_CHARS = 64_000
     }
 
     /**
@@ -68,19 +72,14 @@ class OutputProcessor(
                 } else if (token == protocol.activeToken && code != null) {
                     protocol.started = true
                     publishScreen(sessionId, sessionManager)
-                    val tail = AnsiUtils.stripAnsi(current.rawBuffer.toString())
-                    current.rawBuffer.clear()
-                    if (tail.isNotEmpty()) updateCommandOutput(sessionId, tail, sessionManager)
+                    flushPendingLine(current, sessionManager)
                     finishCurrentCommand(sessionId, sessionManager, code)
                 }
                 return@feed
             }
             if (frame == "\u001b[?1049h" || frame == "\u001b[?1049l") {
                 if (current.isFullscreen) publishScreen(sessionId, sessionManager)
-                else {
-                    val tail = AnsiUtils.stripAnsi(current.rawBuffer.toString())
-                    if (tail.isNotEmpty()) updateCommandOutput(sessionId, tail, sessionManager)
-                }
+                else flushPendingLine(current, sessionManager)
                 current.rawBuffer.clear()
                 current.ansiParser.parse(frame)
                 sessionManager.updateSession(sessionId) { it.copy(isFullscreen = frame.endsWith("h")) }
@@ -94,9 +93,35 @@ class OutputProcessor(
             }
         }
         val current = sessionManager.getSession(sessionId) ?: return
-        if (dynamic || current.rawBuffer.isNotEmpty() || chunk.contains('\r')) {
+        if (dynamic || current.rawBuffer.length > 0 || chunk.contains('\r')) {
             publishScreen(sessionId, sessionManager)
         }
+    }
+
+    /** Only assemble a complete line on a delimiter, a recognized prompt or command completion. */
+    private fun takeLine(session: TerminalSessionData): String {
+        val raw = session.rawBuffer
+        val line = raw.suffix(raw.length)
+        val item = session.currentExecutingCommand
+        val missing = raw.omitted
+        val split = raw.headLength
+        item?.currentLineOmitted = missing
+        raw.clear()
+        if (missing == 0L) return line
+        // An escape sequence at the edge of the head must not consume text from across the gap.
+        val head = AnsiUtils.stripAnsi(line.substring(0, split))
+        item?.currentLineHeadLength = head.length
+        return head + AnsiUtils.stripAnsi(line.substring(split))
+    }
+
+    private fun flushPendingLine(session: TerminalSessionData, manager: SessionManager) {
+        val line = AnsiUtils.stripAnsi(takeLine(session))
+        if (line.isEmpty() && (session.currentExecutingCommand?.currentLineOmitted ?: 0L) == 0L) return
+        val state = sessionStates[session.id]
+        if (state?.justHandledCarriageReturn == true) {
+            updateProgressOutput(session.id, line, manager)
+            state.justHandledCarriageReturn = false
+        } else updateCommandOutput(session.id, line, manager)
     }
 
     private fun publishScreen(sessionId: String, sessionManager: SessionManager) {
@@ -120,97 +145,39 @@ class OutputProcessor(
         sessionManager: SessionManager
     ) {
         val session = sessionManager.getSession(sessionId) ?: return
-        session.rawBuffer.append(chunk)
-
-        if (session.rawBuffer.length > MAX_RAW_BUFFER_CHARS) {
-            val over = session.rawBuffer.length - MAX_RAW_BUFFER_CHARS
-            session.rawBuffer.delete(0, over)
-        }
-
-        Log.d(TAG, "Processing chunk for session $sessionId. New buffer size: ${session.rawBuffer.length}")
-
-        // 始终更新 ANSI 解析器（用于 Canvas 渲染），包括初始化阶段
-        // 这样用户可以看到初始化过程中的所有输出，包括错误信息
         session.ansiParser.parse(chunk)
-        
-        // 如果在全屏模式下，跳过行解析逻辑（全屏应用自己管理屏幕）
-        if (session.isFullscreen) {
-            // 不需要再次解析，ansiParser 已经更新
+        if (session.isFullscreen) return
+        val state = sessionStates.getOrPut(sessionId) { SessionProcessingState() }
+        val raw = session.rawBuffer
+        var start = 0
+        var cursor = 0
+        // A retained fragment has already been scanned. Visit only this new chunk.
+        while (cursor < chunk.length) {
+            val ch = chunk[cursor++]
+            if (ch != '\r' && ch != '\n') continue
+            raw.append(chunk, start, cursor - 1)
+            val line = takeLine(session)
+            val crlf = ch == '\r' && cursor < chunk.length && chunk[cursor] == '\n'
+            if (crlf) cursor++
+            start = cursor
+            if (ch == '\n' || crlf) processLine(sessionId, line, sessionManager)
+            else handleCarriageReturn(sessionId, line, sessionManager)
+        }
+        raw.append(chunk, start)
+        if (raw.length == 0) return
+        val probe = raw.suffix(PROMPT_PROBE_CHARS)
+        if (AnsiUtils.isProgressLine(probe)) {
+            handleCarriageReturn(sessionId, takeLine(session), sessionManager)
             return
         }
-
-        val state = sessionStates.getOrPut(sessionId) { SessionProcessingState() }
-
-        // 从缓冲区中提取并处理行
-        while (session.rawBuffer.isNotEmpty()) {
-            val bufferContent = session.rawBuffer.toString()
-            val newlineIndex = bufferContent.indexOf('\n')
-            val carriageReturnIndex = bufferContent.indexOf('\r')
-
-            if (carriageReturnIndex != -1 && (newlineIndex == -1 || carriageReturnIndex < newlineIndex)) {
-                // We have a carriage return.
-                val line = bufferContent.substring(0, carriageReturnIndex)
-
-                val isCRLF = carriageReturnIndex + 1 < bufferContent.length && bufferContent[carriageReturnIndex + 1] == '\n'
-                val consumedLength = if (isCRLF) carriageReturnIndex + 2 else carriageReturnIndex + 1
-
-                session.rawBuffer.delete(0, consumedLength)
-
-                if (isCRLF) {
-                    // It's a CRLF, treat as a normal line. `processLine` will handle the
-                    // case where this CRLF finalizes a progress-updated line.
-                    Log.d(TAG, "Processing CRLF line: '$line'")
-                    processLine(sessionId, line, sessionManager)
-                } else {
-                    // It's just CR, treat as a progress update.
-                    Log.d(TAG, "Processing CR line: '$line'")
-                    handleCarriageReturn(sessionId, line, sessionManager)
-                }
-            } else if (newlineIndex != -1) {
-                // We have a newline without a preceding carriage return.
-                val line = bufferContent.substring(0, newlineIndex)
-                session.rawBuffer.delete(0, newlineIndex + 1)
-                Log.d(TAG, "Processing LF line: '$line'")
-                processLine(sessionId, line, sessionManager)
-            } else {
-                // No full line-terminator found in the buffer.
-                
-                // 首先检查是否是进度行（优先级最高，避免被误判为提示符）
-                if (AnsiUtils.isProgressLine(bufferContent)) {
-                    Log.d(TAG, "Detected progress line in buffer: '$bufferContent'")
-                    val cleanContent = AnsiUtils.stripAnsi(bufferContent)
-                    Log.d(TAG, "Stripped progress line: '$cleanContent'")
-                    handleCarriageReturn(sessionId, bufferContent, sessionManager)
-                    session.rawBuffer.clear()
-                    continue // Re-check buffer in case more data came in
-                }
-                
-                // 然后检查是否是提示符
-                val cleanContent = AnsiUtils.stripAnsi(bufferContent)
-                
-                // 检查是否是普通 shell 提示符
-                val isShellPrompt = isPrompt(cleanContent)
-                
-                // 使用 PTY 模式检测是否在等待输入
-                val isWaitingInput = isInteractivePrompt(cleanContent, sessionId, sessionManager)
-                
-                if (isShellPrompt || isWaitingInput) {
-                    Log.d(TAG, "Processing remaining buffer as interactive/shell prompt: '$bufferContent'")
-                    // Since this is not a newline-terminated line, the justHandledCarriageReturn
-                    // state from a previous CR is not relevant here. We reset it to ensure
-                    // the prompt is processed correctly by handleReadyState.
-                    state.justHandledCarriageReturn = false
-                    
-                    // 如果是交互式提示符（非普通 shell 提示符），进入交互模式
-                    if (isWaitingInput && !isShellPrompt) {
-                        handleInteractivePrompt(sessionId, cleanContent, sessionManager)
-                    } else {
-                        processLine(sessionId, bufferContent, sessionManager)
-                    }
-                    session.rawBuffer.clear()
-                }
-                break // Exit loop, wait for more data.
-            }
+        val cleanProbe = AnsiUtils.stripAnsi(probe)
+        val isShellPrompt = isPrompt(cleanProbe)
+        val isWaitingInput = isInteractivePrompt(cleanProbe, sessionId, sessionManager)
+        if (isShellPrompt || isWaitingInput) {
+            state.justHandledCarriageReturn = false
+            val line = takeLine(session)
+            if (isWaitingInput && !isShellPrompt) handleInteractivePrompt(sessionId, AnsiUtils.stripAnsi(line), sessionManager)
+            else processLine(sessionId, line, sessionManager)
         }
     }
 
@@ -439,7 +406,9 @@ class OutputProcessor(
 
             val outputBeforePrompt = line.substring(0, match.range.first)
             if (outputBeforePrompt.isNotBlank()) {
-                session.currentCommandOutput.append(outputBeforePrompt)
+                val item = session.currentExecutingCommand
+                if (item == null) session.currentCommandOutput.append(outputBeforePrompt)
+                else item.appendCurrentLine(session.currentCommandOutput, outputBeforePrompt)
             }
             true
         } else {
@@ -588,17 +557,26 @@ class OutputProcessor(
             if (builder.isNotEmpty() && builder.last() != '\n') {
                 builder.append('\n')
             }
-            builder.append(cleanLine)
+            currentItem.appendCurrentLine(builder, cleanLine)
 
             // 实时更新当前输出块
             currentItem.setOutput(builder.toString())
             session.currentOutputLineCount++
             
             // 发出命令执行过程事件
+            val original = cleanLine.length + currentItem.currentLineOmitted
+            val preview = if (currentItem.currentLineOmitted == 0L) null else {
+                val split = minOf(currentItem.currentLineHeadLength, cleanLine.length)
+                TerminalOutputPreview.shortened(cleanLine, split, cleanLine, split, original)
+            }
             onCommandExecutionEvent(CommandExecutionEvent(
                 commandId = currentItem.id,
                 sessionId = sessionId,
-                outputChunk = cleanLine,
+                outputChunk = preview?.text ?: cleanLine,
+                outputCut = preview != null,
+                noticeStart = preview?.noticeStart ?: -1,
+                noticeLength = preview?.noticeLength ?: 0,
+                originalOutputChars = original,
                 isCompleted = false
             ))
 
@@ -606,23 +584,29 @@ class OutputProcessor(
         }
     }
 
-    /** 当前页已满时，将其添加到已完成的页面列表并开始新的一页；翻页了返回 true。 */
-    private fun turnPageIfFull(
-        session: com.ai.assistance.operit.terminal.data.TerminalSessionData,
-        currentItem: com.ai.assistance.operit.terminal.data.CommandHistoryItem,
-    ): Boolean {
-        if (session.currentOutputLineCount < MAX_LINES_PER_HISTORY_ITEM) return false
-        while (currentItem.outputPages.size >= MAX_OUTPUT_PAGES_PER_COMMAND) {
-            currentItem.outputPages.removeAt(0)
-        }
-        // The page as written: a progress line's output is shown trimmed, the page keeps it whole.
-        // The same length means the shown output is already that text (no copy is made then).
+    private fun turnPageIfFull(session: TerminalSessionData, currentItem: CommandHistoryItem): Boolean {
         val builder = session.currentCommandOutput
-        currentItem.outputPages.add(currentItem.output.takeIf { it.length == builder.length } ?: builder.toString())
-        session.currentCommandOutput.clear()
+        if (session.currentOutputLineCount < MAX_LINES_PER_HISTORY_ITEM && builder.length < OUTPUT_CHARS) return false
+        currentItem.appendOutputPage(builder)
+        builder.clear()
         session.currentOutputLineCount = 0
-        currentItem.setOutput("") // 为新页面清空实时输出
+        currentItem.setOutput("")
         return true
+    }
+
+    private fun finalOutput(item: CommandHistoryItem, tail: StringBuilder): TerminalOutputPreview {
+        val output = item.completedOutput
+        if (tail.isNotBlank() || item.hasPageGap) item.appendOutputPage(tail)
+        val original = output.total
+        val preview = output.modelPreview()
+        if (preview.noticeStart < 0) {
+            val trimmed = preview.text.trim()
+            item.setOutput(trimmed)
+            return TerminalOutputPreview(trimmed)
+        }
+        val omitted = original - (preview.text.length - preview.noticeLength)
+        item.setOutput(preview.localized(omissionNotice(omitted)).trim())
+        return preview
     }
 
     private fun updateProgressOutput(
@@ -636,17 +620,7 @@ class OutputProcessor(
         val lastExecutingItem = session.currentExecutingCommand
 
         if (lastExecutingItem != null && lastExecutingItem.isExecuting) {
-             // More efficient way to replace the last line
-            val lastNewlineIndex = builder.lastIndexOf('\n')
-            if (lastNewlineIndex != -1) {
-                // Found a newline, replace everything after it
-                builder.setLength(lastNewlineIndex + 1)
-                builder.append(cleanLine)
-            } else {
-                // No newline, replace the whole buffer
-                builder.clear()
-                builder.append(cleanLine)
-            }
+            lastExecutingItem.appendCurrentLine(builder, cleanLine, replaceLastLine = true)
             // Update history from the builder
             lastExecutingItem.setOutput(builder.toString().trimEnd())
         }
@@ -666,19 +640,8 @@ class OutputProcessor(
         val lastExecutingItem = session.currentExecutingCommand
 
         if (lastExecutingItem != null && lastExecutingItem.isExecuting) {
-            val finalOutput = buildString {
-                if (lastExecutingItem.outputPages.isNotEmpty()) {
-                    append(lastExecutingItem.outputPages.joinToString("\n"))
-                }
-                // Trimmed only as a whole below: a page break must not cut a line's own spaces.
-                val tail = session.currentCommandOutput.toString()
-                if (tail.isNotBlank()) {
-                    if (isNotEmpty()) append('\n')
-                    append(tail)
-                }
-            }.trim()
+            val finalOutput = finalOutput(lastExecutingItem, session.currentCommandOutput)
 
-            lastExecutingItem.setOutput(finalOutput)
             lastExecutingItem.setExecuting(false)
 
             Log.i(TAG, "Finishing command ${lastExecutingItem.id} for session $sessionId")
@@ -687,13 +650,18 @@ class OutputProcessor(
             onCommandExecutionEvent(CommandExecutionEvent(
                 commandId = lastExecutingItem.id,
                 sessionId = sessionId,
-                outputChunk = finalOutput,
+                outputChunk = finalOutput.text,
+                noticeStart = finalOutput.noticeStart,
+                noticeLength = finalOutput.noticeLength,
+                outputCut = finalOutput.noticeStart >= 0,
+                originalOutputChars = lastExecutingItem.completedOutput.total,
                 isCompleted = true,
                 terminationReason = if (session.commandLifecycle.cancellingCommandId == lastExecutingItem.id) "cancelled" else null,
                 exitCode = exitCode,
                 screen = session.commandLifecycle.latestScreen,
                 screenFullscreen = session.commandLifecycle.latestScreenFullscreen
             ))
+            lastExecutingItem.completedOutput.clear()
 
             // Clear the reference since command is no longer executing
             session.currentExecutingCommand = null
@@ -730,38 +698,34 @@ class OutputProcessor(
         if (session.commandLifecycle.closed) return
         session.commandLifecycle.closed = true
         val sessionId = session.id
-        val remainingOutput = AnsiUtils.stripAnsi(session.rawBuffer.toString())
-        session.rawBuffer.clear()
+        val remainingOutput = AnsiUtils.stripAnsi(takeLine(session))
         session.ansiParser.parse("\r\n$message\r\n")
 
         val lastExecutingItem = session.currentExecutingCommand
         if (lastExecutingItem != null && lastExecutingItem.isExecuting) {
             val builder = session.currentCommandOutput
-            builder.append(remainingOutput)
+            if (remainingOutput.isNotEmpty() || lastExecutingItem.currentLineOmitted > 0) {
+                lastExecutingItem.appendCurrentLine(builder, remainingOutput,
+                    replaceLastLine = sessionStates[sessionId]?.justHandledCarriageReturn == true)
+            }
             if (builder.isNotEmpty() && builder.last() != '\n') {
                 builder.append('\n')
             }
             builder.append(message)
 
-            val finalOutput = buildString {
-                if (lastExecutingItem.outputPages.isNotEmpty()) {
-                    append(lastExecutingItem.outputPages.joinToString("\n"))
-                }
-                val tail = builder.toString()
-                if (tail.isNotBlank()) {
-                    if (isNotEmpty()) append('\n')
-                    append(tail)
-                }
-            }.trim()
+            val finalOutput = finalOutput(lastExecutingItem, builder)
 
-            lastExecutingItem.setOutput(finalOutput)
             lastExecutingItem.setExecuting(false)
 
             onCommandExecutionEvent(
                 CommandExecutionEvent(
                     commandId = lastExecutingItem.id,
                     sessionId = sessionId,
-                    outputChunk = finalOutput,
+                    outputChunk = finalOutput.text,
+                    noticeStart = finalOutput.noticeStart,
+                    noticeLength = finalOutput.noticeLength,
+                    outputCut = finalOutput.noticeStart >= 0,
+                    originalOutputChars = lastExecutingItem.completedOutput.total,
                     isCompleted = true,
                     terminationReason = "session_closed",
                     sessionExitCode = sessionExitCode,
@@ -769,6 +733,7 @@ class OutputProcessor(
                     screenFullscreen = session.commandLifecycle.latestScreenFullscreen
                 )
             )
+            lastExecutingItem.completedOutput.clear()
 
             session.currentExecutingCommand = null
         }

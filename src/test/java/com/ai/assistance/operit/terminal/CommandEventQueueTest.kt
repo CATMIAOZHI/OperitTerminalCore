@@ -10,6 +10,20 @@ import org.junit.Test
 class CommandEventQueueTest {
     private fun drain(queue: CommandEventQueue) = generateSequence { queue.poll() }.toList()
 
+    @Test fun `queue and producer gaps are counted once in a live model preview`() {
+        val queue = CommandEventQueue(maxEvents = 1)
+        val output = BoundedTerminalOutput()
+        queue.offer(CommandExecutionEvent("c", "s", "head", false))
+        output.append(requireNotNull(queue.poll()))
+        queue.offer(CommandExecutionEvent("c", "s", "dropped", false))
+        val notice = "\n[… 100 characters omitted …]\n"
+        queue.offer(CommandExecutionEvent("c", "s", "a${notice}end", false, outputCut = true,
+            originalOutputChars = 104, noticeStart = 1, noticeLength = notice.length))
+        drain(queue).forEach { output.append(it) }
+        assertEquals(115L, output.total)
+        assertEquals("head\n[… 108 characters omitted …]\nend", output.preview())
+    }
+
     @Test
     fun `stalled delivery keeps start, newest screen and completion, and says what it skipped`() {
         val queue = CommandEventQueue(maxChars = 100_000, maxEvents = 100)

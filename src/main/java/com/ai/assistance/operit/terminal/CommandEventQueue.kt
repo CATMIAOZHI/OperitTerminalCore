@@ -67,9 +67,16 @@ internal class CommandEventQueue(
                 skipped.remove(entry.key)
                 return event
             }
-            if (event.outputChunk.isEmpty()) return event
+            if (entry.kept || event.outputChunk.isEmpty()) return event
             val count = skipped.remove(entry.key) ?: return event
-            return event.copy(outputChunk = "[… $count characters of output skipped: printed faster than read …]\n" + event.outputChunk)
+            val prefix = "[… $count characters of output skipped: printed faster than read …]\n"
+            return event.copy(
+                outputChunk = prefix + event.outputChunk,
+                originalOutputChars = count + event.originalChars(),
+                noticeStart = if (event.noticeStart >= 0) prefix.length + event.noticeStart else -1,
+                skippedPrefixLength = prefix.length,
+                outputCut = true,
+            )
         }
     }
 
@@ -89,7 +96,7 @@ internal class CommandEventQueue(
                 if (entry.kept) continue
                 waiting.remove()
                 clear(entry)
-                if (event.outputChunk.isNotEmpty()) skipped.merge(entry.key, event.outputChunk.length.toLong(), Long::plus)
+                if (event.outputChunk.isNotEmpty()) skipped.merge(entry.key, event.originalChars(), Long::plus)
             }
         }
         // Cutting only lowers characters, not the number of events.
@@ -107,6 +114,10 @@ internal class CommandEventQueue(
             // Neutral on purpose: the command did finish, and running it again may repeat what it did.
             outputChunk = "[… this command finished, but its $left could not be kept while waiting to be read. " +
                 "Check the files or logs it wrote …]",
+            originalOutputChars = 0,
+            noticeStart = -1,
+            noticeLength = 0,
+            skippedPrefixLength = 0,
             screen = null,
             outputCut = event.outputChunk.isNotEmpty(),
             screenCut = event.screen != null,
@@ -126,6 +137,8 @@ internal class CommandEventQueue(
     }
 
     private fun CommandExecutionEvent.isScreenOnly() = !isCompleted && outputChunk.isEmpty() && screen != null
+
+    private fun CommandExecutionEvent.originalChars() = originalOutputChars.takeIf { it > 0 } ?: outputChunk.length.toLong()
 
     /** Characters held, plus a little for the event itself. */
     private fun CommandExecutionEvent.cost(): Long = 32L + outputChunk.length + (screen?.length ?: 0)

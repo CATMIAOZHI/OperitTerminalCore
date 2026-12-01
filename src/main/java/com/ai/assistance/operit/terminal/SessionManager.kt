@@ -99,7 +99,9 @@ class SessionManager(private val terminalManager: TerminalManager) {
             Log.e("SessionManager", "Error cleaning up session streams", e)
         } finally {
             // The process goes first: a write stuck in a full PTY holds the writer until it does.
-            terminalManager.closeTerminalSession(sessionId)
+            terminalManager.closeTerminalSession(sessionId, sessionToClose.pty.takeIf {
+                sessionToClose.terminalType == TerminalType.LOCAL
+            })
             sessionToClose.sessionWriter?.let { writer ->
                 Thread({
                     runCatching { writer.close() }
@@ -111,6 +113,22 @@ class SessionManager(private val terminalManager: TerminalManager) {
         terminalManager.onSessionClosed(sessionId)
         Log.d("SessionManager", "Closed session: $sessionId")
         return true
+    }
+
+    /** The final command events have already been published. Keep the user's scrollback usable. */
+    internal fun releaseExitedSession(sessionId: String) {
+        val session = getSession(sessionId) ?: return
+        synchronized(session.commandLifecycle) {
+            if (!session.commandLifecycle.closed) return
+            if (session.automation && !session.commandLifecycle.attached &&
+                takeSession(sessionId, requireNotCurrent = true) != null) return
+            updateSession(sessionId) {
+                it.commandLifecycle.latestScreen = null
+                it.commandLifecycle.protocol.envelope = null
+                it.copy(terminalSession = null, pty = null, sessionWriter = null, readJob = null,
+                    exitJob = null, currentCommandOutput = StringBuilder(), rawBuffer = BoundedTerminalOutput())
+            }
+        }
     }
 
     /** Atomically claim a visible session for closing so concurrent close callers are ordered. */
