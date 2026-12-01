@@ -136,6 +136,30 @@ class TerminalManager private constructor(
     // 暴露会话管理器的状态
     val terminalState: StateFlow<TerminalState> = sessionManager.state
 
+    /**
+     * For memory samples: the open sessions, and the output text they still hold (the current
+     * command's pages and buffers). Each session is read as it is now, under the lock its output is
+     * written with, one lock at a time.
+     */
+    fun outputStats(): Pair<Int, Long> {
+        var open = 0
+        var chars = 0L
+        val listedSessions = terminalState.value.sessions
+        listedSessions.forEach { listed ->
+            // A session's copies share one lifecycle: looked up again under its lock, it is the current one.
+            synchronized(listed.commandLifecycle) {
+                val session = if (terminalState.value.sessions === listedSessions) listed
+                    else sessionManager.getSession(listed.id) ?: return@synchronized
+                if (session.commandLifecycle.closed) return@synchronized
+                open++
+                val item = session.currentExecutingCommand
+                chars += (item?.outputPages?.toList()?.sumOf { it.length.toLong() } ?: 0L) + (item?.output?.length ?: 0) +
+                    session.currentCommandOutput.length + session.rawBuffer.length
+            }
+        }
+        return open to chars
+    }
+
     // 为了向后兼容，提供单独的状态流
     val sessions = terminalState.map { it.sessions }
     val currentSessionId = terminalState.map { it.currentSessionId }
@@ -160,6 +184,9 @@ class TerminalManager private constructor(
                 INSTANCE ?: TerminalManager(context.applicationContext).also { INSTANCE = it }
             }
         }
+
+        /** The terminal when something already started it; never starts one (for memory samples). */
+        fun peek(): TerminalManager? = INSTANCE
 
         private const val TAG = "TerminalManager"
         private const val UBUNTU_FILENAME = "ubuntu-noble-aarch64-pd-v4.18.0.tar.xz"

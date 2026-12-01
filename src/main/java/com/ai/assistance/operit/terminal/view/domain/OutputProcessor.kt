@@ -279,8 +279,16 @@ class OutputProcessor(
                     // Always append a newline to finalize the line and move to the next.
                     val currentItem = session.currentExecutingCommand
                     if (currentItem != null) {
-                        session.currentCommandOutput.append('\n')
-                        currentItem.setOutput(session.currentCommandOutput.toString())
+                        // A finished progress line counts toward the page like any other line:
+                        // output made only of such lines otherwise never turned a page and kept
+                        // growing for as long as the command ran.
+                        val counted = currentItem.isExecuting && !echoing(session) &&
+                            session.currentCommandOutput.isNotEmpty()
+                        if (counted) session.currentOutputLineCount++
+                        if (!(counted && turnPageIfFull(session, currentItem))) {
+                            session.currentCommandOutput.append('\n')
+                            currentItem.setOutput(session.currentCommandOutput.toString())
+                        }
                     }
                 } else {
                     handleReadyState(sessionId, line, sessionManager)
@@ -594,17 +602,27 @@ class OutputProcessor(
                 isCompleted = false
             ))
 
-            if (session.currentOutputLineCount >= MAX_LINES_PER_HISTORY_ITEM) {
-                // 当前页已满，将其添加到已完成的页面列表并开始新的一页
-                while (currentItem.outputPages.size >= MAX_OUTPUT_PAGES_PER_COMMAND) {
-                    currentItem.outputPages.removeAt(0)
-                }
-                currentItem.outputPages.add(currentItem.output)
-                builder.clear()
-                session.currentOutputLineCount = 0
-                currentItem.setOutput("") // 为新页面清空实时输出
-            }
+            turnPageIfFull(session, currentItem)
         }
+    }
+
+    /** 当前页已满时，将其添加到已完成的页面列表并开始新的一页；翻页了返回 true。 */
+    private fun turnPageIfFull(
+        session: com.ai.assistance.operit.terminal.data.TerminalSessionData,
+        currentItem: com.ai.assistance.operit.terminal.data.CommandHistoryItem,
+    ): Boolean {
+        if (session.currentOutputLineCount < MAX_LINES_PER_HISTORY_ITEM) return false
+        while (currentItem.outputPages.size >= MAX_OUTPUT_PAGES_PER_COMMAND) {
+            currentItem.outputPages.removeAt(0)
+        }
+        // The page as written: a progress line's output is shown trimmed, the page keeps it whole.
+        // The same length means the shown output is already that text (no copy is made then).
+        val builder = session.currentCommandOutput
+        currentItem.outputPages.add(currentItem.output.takeIf { it.length == builder.length } ?: builder.toString())
+        session.currentCommandOutput.clear()
+        session.currentOutputLineCount = 0
+        currentItem.setOutput("") // 为新页面清空实时输出
+        return true
     }
 
     private fun updateProgressOutput(
@@ -652,8 +670,9 @@ class OutputProcessor(
                 if (lastExecutingItem.outputPages.isNotEmpty()) {
                     append(lastExecutingItem.outputPages.joinToString("\n"))
                 }
-                val tail = session.currentCommandOutput.toString().trim()
-                if (tail.isNotEmpty()) {
+                // Trimmed only as a whole below: a page break must not cut a line's own spaces.
+                val tail = session.currentCommandOutput.toString()
+                if (tail.isNotBlank()) {
                     if (isNotEmpty()) append('\n')
                     append(tail)
                 }
@@ -728,8 +747,8 @@ class OutputProcessor(
                 if (lastExecutingItem.outputPages.isNotEmpty()) {
                     append(lastExecutingItem.outputPages.joinToString("\n"))
                 }
-                val tail = builder.toString().trim()
-                if (tail.isNotEmpty()) {
+                val tail = builder.toString()
+                if (tail.isNotBlank()) {
                     if (isNotEmpty()) append('\n')
                     append(tail)
                 }
