@@ -319,6 +319,23 @@ class LocalFileSystemProvider(
             false
         }
     }
+
+    override suspend fun statPath(path: String): FileSystemProvider.PathStat? = withContext(Dispatchers.IO) {
+        try {
+            val attributes = java.nio.file.Files.readAttributes(
+                java.nio.file.Paths.get(mapPath(path)), java.nio.file.attribute.BasicFileAttributes::class.java)
+            FileSystemProvider.PathStat(
+                exists = true,
+                isDirectory = attributes.isDirectory,
+                size = if (attributes.isRegularFile || attributes.isDirectory) attributes.size() else -1L,
+            )
+        } catch (_: java.nio.file.NoSuchFileException) {
+            FileSystemProvider.PathStat(false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not check path: $path", e)
+            null
+        }
+    }
     
     override suspend fun isDirectory(path: String): Boolean = withContext(Dispatchers.IO) {
         try {

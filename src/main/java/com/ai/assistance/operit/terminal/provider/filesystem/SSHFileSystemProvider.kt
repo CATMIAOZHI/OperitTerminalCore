@@ -390,6 +390,43 @@ class SSHFileSystemProvider(
         }
     }
     
+    override suspend fun statPath(path: String): FileSystemProvider.PathStat? = withContext(Dispatchers.IO) {
+        try {
+            // "~" only from the server's own answer: the /root fallback could look at another file than a
+            // later write, which may learn the real home, goes to.
+            val expandedPath = when {
+                path == "~" || path.startsWith("~/") -> {
+                    // Any failure here, "no such file" too, leaves the path unknown.
+                    val home = remoteHome ?: try {
+                        sftpOperationLock.withLock { getSftpChannel().home }.also { remoteHome = it }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "[statPath] Could not learn the home folder for: $path", e)
+                        return@withContext null
+                    }
+                    if (path == "~") home else "$home/${path.substring(2)}"
+                }
+                path.startsWith("/") -> path
+                // A relative path (~user, ./x) is resolved by the server against a folder it may not
+                // report, so "no such file" could be about that folder: left unknown.
+                else -> return@withContext null
+            }
+            sftpOperationLock.withLock {
+                val attrs = getSftpChannel().stat(expandedPath)
+                val sizeKnown = (attrs.flags and com.jcraft.jsch.SftpATTRS.SSH_FILEXFER_ATTR_SIZE) != 0
+                FileSystemProvider.PathStat(
+                    exists = true,
+                    isDirectory = attrs.isDir,
+                    size = if ((attrs.isReg || attrs.isDir) && sizeKnown) attrs.size else -1L,
+                )
+            }
+        } catch (e: com.jcraft.jsch.SftpException) {
+            if (e.id == com.jcraft.jsch.ChannelSftp.SSH_FX_NO_SUCH_FILE) FileSystemProvider.PathStat(false) else null
+        } catch (e: Exception) {
+            Log.e(TAG, "[statPath] Could not check path: $path", e)
+            null
+        }
+    }
+
     override suspend fun isDirectory(path: String): Boolean = withContext(Dispatchers.IO) {
         try {
             val expandedPath = expandPath(path)

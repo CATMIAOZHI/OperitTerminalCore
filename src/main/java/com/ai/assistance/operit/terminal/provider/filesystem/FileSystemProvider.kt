@@ -267,6 +267,19 @@ interface FileSystemProvider {
     suspend fun exists(path: String): Boolean
 
     /**
+     * What one look at [path] tells: there or not, and its kind and size. [size] is -1 when unknown,
+     * and for anything but a regular file or folder (a pipe, a device).
+     */
+    data class PathStat(val exists: Boolean, val isDirectory: Boolean = false, val size: Long = 0)
+
+    /**
+     * Like [exists], [isDirectory] and [getFileSize] together, but null when the provider could not
+     * tell (an I/O or permission error, a lost connection), where those report "missing" or 0. A
+     * provider that cannot tell these apart keeps the default: always unknown.
+     */
+    suspend fun statPath(path: String): PathStat? = null
+
+    /**
      * 检查是否为目录
      * @param path 路径
      * @return 是否为目录，如果不存在返回false
