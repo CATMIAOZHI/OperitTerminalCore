@@ -69,22 +69,41 @@ private fun processExecutable(pid: Int): String? = runCatching {
     checkNotNull(procReader.get()).text(File("/proc/$pid/cmdline")).substringBefore('\u0000').substringAfterLast('/')
 }.getOrNull()
 
+private val prootExecutables = setOf("proot", "proot.bin", "libproot.so")
+
+private fun tracerOf(pid: Int): Int? = runCatching {
+    checkNotNull(procReader.get()).text(File("/proc/$pid/status")).lineSequence()
+        .firstOrNull { it.startsWith("TracerPid:") }?.substringAfter(':')?.trim()?.toIntOrNull()
+}.getOrNull()
+
 /**
- * The live processes in [owner]'s PTY session as (pid, start time), the owner included. Null when
- * they cannot all be seen: the owner is gone or its pid was reused, or the session runs `su` (a root
- * shell started through su lives outside this session). Only looks, never signals.
+ * The live processes in [owner]'s PTY session as (pid, start time), the owner included, plus those
+ * its PRoot still traces after they left the session (a daemon that called setsid), since closing
+ * the session has PRoot end them too. Null when they cannot all be seen: the owner is gone or its
+ * pid was reused, or the session runs `su` (a root shell started through su lives outside this
+ * session). Only looks, never signals.
  */
 internal fun ptySessionMembers(owner: SessionProcessIdentity): Set<Pair<Int, Long>>? {
     val current = readSessionProcess(owner.pid) ?: return null
     if (current.startTime != owner.startTime || current.state == "Z" || current.state == "X") return null
     val entries = File("/proc").listFiles() ?: return null
     val members = HashSet<Pair<Int, Long>>()
+    val outside = ArrayList<SessionProcessIdentity>()
+    val tracers = HashSet<Int>()
     for (entry in entries) {
         val member = entry.name.toIntOrNull()?.let(::readSessionProcess) ?: continue
-        if (member.sessionId != owner.sessionId || member.state == "Z" || member.state == "X") continue
-        if (processExecutable(member.pid) == "su") return null
+        if (member.state == "Z" || member.state == "X") continue
+        if (member.sessionId != owner.sessionId) {
+            outside += member
+            continue
+        }
+        when (processExecutable(member.pid)) {
+            "su" -> return null
+            in prootExecutables -> tracers += member.pid
+        }
         members += member.pid to member.startTime
     }
+    if (tracers.isNotEmpty()) outside.forEach { if (tracerOf(it.pid) in tracers) members += it.pid to it.startTime }
     return members
 }
 
@@ -124,7 +143,7 @@ internal suspend fun terminatePtySession(owner: SessionProcessIdentity, timeoutM
         }
     }
     val initial = members() ?: return false
-    initial.filter { processExecutable(it.pid) in setOf("proot", "proot.bin", "libproot.so") }
+    initial.filter { processExecutable(it.pid) in prootExecutables }
         .forEach { signal(it, OsConstants.SIGQUIT) }
 
     val graceful = withTimeoutOrNull((timeoutMs / 2).coerceAtLeast(1)) {

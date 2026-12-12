@@ -74,6 +74,12 @@ class TerminalManager private constructor(
     private val context: Context
 ) {
     internal val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    /**
+     * Each session's output reader blocks a thread for the session's whole life. Kept off the 64
+     * threads Dispatchers.IO shares with the rest of the app, so many open sessions cannot leave
+     * settings reads and network calls waiting for a thread.
+     */
+    private val ptyReadDispatcher = Dispatchers.IO.limitedParallelism(PTY_READ_THREADS)
     private val envInitMutex = Mutex()
     private var isEnvInitialized = false
 
@@ -195,6 +201,8 @@ class TerminalManager private constructor(
     val terminalEmulator = terminalState.map { it.currentSession?.ansiParser ?: AnsiTerminalEmulator() }
 
     companion object {
+        /** Output readers that may block at once; well above any number of sessions kept open. */
+        private const val PTY_READ_THREADS = 1024
         @Volatile private var ubuntuArchivePreparer: (suspend (Context, File) -> Unit)? = null
 
         /** Host may supply a verified archive; standalone consumers retain bundled assets. */
@@ -358,6 +366,52 @@ class TerminalManager private constructor(
     /** Closes [sessionId] if no command was ever sent to it and no one took it over. */
     fun closeSessionIfUnused(sessionId: String): Boolean =
         sessionManager.closeSession(sessionId) { unused(it, null) }
+
+    /**
+     * [sessionId] as it is now, to close it later once it sits quiet ([closeSessionIfQuiet]); null
+     * when it could never be told quiet: SSH, chroot or su, gone, or already used or taken over
+     * (whatever it started would count as its own). Taken right after a tool made it.
+     */
+    fun quietMark(sessionId: String): SessionUseMark? {
+        val session = sessionManager.getSession(sessionId) ?: return null
+        if (session.terminalType != TerminalType.LOCAL || session.commandLifecycle.mayRunAsRoot) return null
+        fun fresh() = synchronized(session.commandLifecycle) {
+            val lifecycle = session.commandLifecycle
+            !lifecycle.closed && !lifecycle.attached && lifecycle.commandsSent == 0
+        }
+        if (!fresh()) return null
+        val processes = session.pty?.sessionMembers() ?: return null
+        return if (fresh()) SessionUseMark(processes) else null
+    }
+
+    /**
+     * Closes [sessionId] if it sits quiet: not taken over or shown, nothing runs or waits in it, and
+     * it has no process [mark] did not have (a server or job left running keeps it open), and
+     * [stillWanted] holds at the end. A command sent while the processes are read keeps it open.
+     * True when closed.
+     */
+    fun closeSessionIfQuiet(sessionId: String, mark: SessionUseMark, stillWanted: () -> Boolean = { true }): Boolean {
+        val session = sessionManager.getSession(sessionId) ?: return false
+        val sent = synchronized(session.commandLifecycle) {
+            if (!quiet(session)) return false
+            session.commandLifecycle.commandsSent
+        }
+        val processes = session.pty?.sessionMembers() ?: return false
+        if (!mark.processes.containsAll(processes)) return false
+        return sessionManager.closeSession(sessionId) {
+            quiet(it) && it.commandLifecycle.commandsSent == sent && stillWanted()
+        }
+    }
+
+    private fun quiet(session: TerminalSessionData): Boolean = synchronized(session.commandLifecycle) {
+        val lifecycle = session.commandLifecycle
+        !lifecycle.closed && !lifecycle.attached &&
+            lifecycle.cancellingCommandId == null &&
+            terminalState.value.currentSessionId != session.id &&
+            !session.isInteractiveMode &&
+            session.currentExecutingCommand?.isExecuting != true &&
+            session.commandQueue.isEmpty()
+    }
 
     /**
      * [session] is not taken over or shown, nothing runs or waits in it, and the commands sent to it
@@ -791,7 +845,7 @@ class TerminalManager private constructor(
                 val sessionWriter = terminalSession.stdin.writer()
 
                 // 启动读取协程
-                val readJob = launch(start = CoroutineStart.LAZY) {
+                val readJob = launch(ptyReadDispatcher, start = CoroutineStart.LAZY) {
                     var reachedEof = false
                     var readFailure: Exception? = null
                     try {
