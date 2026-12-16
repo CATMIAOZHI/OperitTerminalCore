@@ -257,6 +257,11 @@ class SSHTerminalProvider(
         env["TERM"] = "xterm-256color"
         env["LANG"] = "en_US.UTF-8"
         env["SSH_COMMAND"] = buildSshCommand()
+        // The host's variables (and the files it writes for them, before this shell starts)
+        // reach the Ubuntu shell this ssh runs in, as they do the local terminal's.
+        val extra = TerminalManager.extraEnvironment()
+        env.putAll(extra)
+        env["OPERIT_EXTRA_ENV"] = extra.entries.joinToString(" ") { "${it.key}=${it.value}" }
         return env
     }
 }

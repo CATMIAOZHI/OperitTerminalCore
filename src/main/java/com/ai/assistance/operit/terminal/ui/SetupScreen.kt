@@ -645,7 +645,8 @@ private suspend fun checkPackageInstalled(
         "nodejs" -> "node -v 2>/dev/null"
         "pnpm" -> "test -f \"\$(npm prefix -g)/bin/pnpm\" && echo FOUND_PNPM"
         "go" -> "command -v go"
-        "ssh" -> "command -v ssh"
+        // The real client: a host may put its own ssh in front of it on PATH.
+        "ssh" -> "test -x /usr/bin/ssh && echo /usr/bin/ssh"
         "sshpass" -> "command -v sshpass"
         "openssh-server" -> "command -v sshd"
         "gradle" -> "command -v gradle"

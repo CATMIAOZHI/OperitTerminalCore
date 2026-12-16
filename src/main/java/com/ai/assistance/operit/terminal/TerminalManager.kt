@@ -214,6 +214,18 @@ class TerminalManager private constructor(
             extraEnvironmentProvider = provider
         }
 
+        @Volatile private var sshProxyProvider: ((String) -> Pair<String, Int>?)? = null
+
+        /**
+         * The HTTP proxy (host, port) the app's own SSH connection to a host must go through, or
+         * null for a direct connection. A provider that throws keeps the connection from being made.
+         */
+        fun setSshProxyProvider(provider: ((String) -> Pair<String, Int>?)?) {
+            sshProxyProvider = provider
+        }
+
+        internal fun sshProxy(host: String): Pair<String, Int>? = sshProxyProvider?.invoke(host)
+
         internal fun extraEnvironment(): Map<String, String> =
             extraEnvironmentProvider?.invoke().orEmpty().onEach { (key, value) ->
                 require(key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && value.none { it.isWhitespace() || it == '"' || it == '\'' || it == '\\' || it == '$' || it == '`' }) {

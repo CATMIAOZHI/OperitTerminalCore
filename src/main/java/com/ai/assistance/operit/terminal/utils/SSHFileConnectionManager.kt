@@ -165,6 +165,10 @@ class SSHFileConnectionManager private constructor(private val context: Context)
                     
                     // 创建会话
                     val sshSession = jsch.getSession(config.username, config.host, config.port)
+                    // Through the host's proxy when it asks for one (the proxy looks up the name).
+                    com.ai.assistance.operit.terminal.TerminalManager.sshProxy(config.host)?.let { (proxyHost, proxyPort) ->
+                        sshSession.setProxy(com.jcraft.jsch.ProxyHTTP(proxyHost, proxyPort))
+                    }
                     
                     // 设置密码（如果使用密码认证）
                     if (config.authType == SSHAuthType.PASSWORD && config.password != null) {
