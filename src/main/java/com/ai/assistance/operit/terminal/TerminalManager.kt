@@ -204,6 +204,22 @@ class TerminalManager private constructor(
         /** Output readers that may block at once; well above any number of sessions kept open. */
         private const val PTY_READ_THREADS = 1024
         @Volatile private var ubuntuArchivePreparer: (suspend (Context, File) -> Unit)? = null
+        @Volatile private var extraEnvironmentProvider: (() -> Map<String, String>)? = null
+
+        /**
+         * Variables the host gives every shell started from now on (e.g. a proxy address); the
+         * values must not contain spaces. A provider that throws keeps the shell from starting.
+         */
+        fun setExtraEnvironmentProvider(provider: (() -> Map<String, String>)?) {
+            extraEnvironmentProvider = provider
+        }
+
+        internal fun extraEnvironment(): Map<String, String> =
+            extraEnvironmentProvider?.invoke().orEmpty().onEach { (key, value) ->
+                require(key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && value.none { it.isWhitespace() || it == '"' || it == '\'' || it == '\\' || it == '$' || it == '`' }) {
+                    "Invalid terminal environment variable $key"
+                }
+            }
 
         /** Host may supply a verified archive; standalone consumers retain bundled assets. */
         fun setUbuntuArchivePreparer(preparer: suspend (Context, File) -> Unit) {
@@ -1669,6 +1685,7 @@ EOF
         if [ "$8" = "1" ]; then
           AUTOMATION_ENV="PAGER=cat GIT_PAGER=cat GIT_TERMINAL_PROMPT=0"
         fi
+        EXTRA_ENV="$9"
         cleanup_mounts(){
           "${'$'}BIN/busybox" umount "${'$'}UBUNTU_PATH/dev/pts" 2>/dev/null || true
           "${'$'}BIN/busybox" umount "${'$'}UBUNTU_PATH/dev" 2>/dev/null || true
@@ -1693,13 +1710,13 @@ EOF
         "${'$'}BIN/busybox" mount --bind /data/local/tmp "${'$'}UBUNTU_PATH/data/local/tmp" 2>/dev/null || true
         "${'$'}BIN/busybox" mount --bind "${'$'}HOME_DIR" "${'$'}UBUNTU_PATH${'$'}HOME_DIR" 2>/dev/null || true
         COMMAND_TO_EXEC="$(cat "${'$'}CMD_FILE" 2>/dev/null)"
-        "${'$'}BIN/busybox" chroot "${'$'}UBUNTU_PATH" /usr/bin/env -i ${'$'}AUTOMATION_ENV HOME=/root TERM=xterm-256color LANG=en_US.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "COMMAND_TO_EXEC=${'$'}COMMAND_TO_EXEC" "OPERIT_UID=${'$'}OPERIT_UID" "OPERIT_GID=${'$'}OPERIT_GID" "OPERIT_GROUPS=${'$'}OPERIT_GROUPS" /bin/bash -lc 'echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; umask 0002; if [ -n "${'$'}OPERIT_GID" ]; then chown 0:"${'$'}OPERIT_GID" /root 2>/dev/null || true; chmod 2775 /root 2>/dev/null || true; fi; eval "${'$'}COMMAND_TO_EXEC"'
+        "${'$'}BIN/busybox" chroot "${'$'}UBUNTU_PATH" /usr/bin/env -i ${'$'}AUTOMATION_ENV ${'$'}EXTRA_ENV HOME=/root TERM=xterm-256color LANG=en_US.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "COMMAND_TO_EXEC=${'$'}COMMAND_TO_EXEC" "OPERIT_UID=${'$'}OPERIT_UID" "OPERIT_GID=${'$'}OPERIT_GID" "OPERIT_GROUPS=${'$'}OPERIT_GROUPS" /bin/bash -lc 'echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; umask 0002; if [ -n "${'$'}OPERIT_GID" ]; then chown 0:"${'$'}OPERIT_GID" /root 2>/dev/null || true; chmod 2775 /root 2>/dev/null || true; fi; eval "${'$'}COMMAND_TO_EXEC"'
         ret=${'$'}?
         cleanup_mounts
         exit ${'$'}ret
         EOF
             chmod 700 "${'$'}CHROOT_WRAPPER" 2>/dev/null || true
-            exec su -c "sh \"${'$'}CHROOT_WRAPPER\" \"${'$'}BIN\" \"${'$'}UBUNTU_PATH\" \"${'$'}CMD_FILE\" \"${homeDir}\" \"${'$'}OPERIT_UID\" \"${'$'}OPERIT_GID\" \"${'$'}OPERIT_GROUPS\" \"${'$'}OPERIT_AUTOMATION\""
+            exec su -c "sh \"${'$'}CHROOT_WRAPPER\" \"${'$'}BIN\" \"${'$'}UBUNTU_PATH\" \"${'$'}CMD_FILE\" \"${homeDir}\" \"${'$'}OPERIT_UID\" \"${'$'}OPERIT_GID\" \"${'$'}OPERIT_GROUPS\" \"${'$'}OPERIT_AUTOMATION\" \"${'$'}OPERIT_EXTRA_ENV\""
           fi
           if ! resolve_proot_runtime; then
             return 1
@@ -1730,6 +1747,7 @@ $prootBindSetup
               -w /root \
               /usr/bin/env -i \
                 ${'$'}AUTOMATION_ENV \
+                ${'$'}OPERIT_EXTRA_ENV \
                 HOME=/root \
                 TERM=xterm-256color \
                 LANG=en_US.UTF-8 \
@@ -1746,6 +1764,7 @@ $prootBindSetup
               -w /root \
               /usr/bin/env -i \
                 ${'$'}AUTOMATION_ENV \
+                ${'$'}OPERIT_EXTRA_ENV \
                 HOME=/root \
                 TERM=xterm-256color \
                 LANG=en_US.UTF-8 \

@@ -5,6 +5,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import com.ai.assistance.operit.terminal.Pty
+import com.ai.assistance.operit.terminal.TerminalManager
 import com.ai.assistance.operit.terminal.TerminalSession
 import com.ai.assistance.operit.terminal.provider.filesystem.FileSystemProvider
 import com.ai.assistance.operit.terminal.provider.filesystem.LocalFileSystemProvider
@@ -485,6 +486,10 @@ class LocalTerminalProvider(
         env["PROOT_TMP_DIR"] = File(filesDir, "tmp").absolutePath
         env["TERM"] = "xterm-256color"
         env["LANG"] = "en_US.UTF-8"
+        // The host's variables reach this shell and, through OPERIT_EXTRA_ENV, the Ubuntu one.
+        val extra = TerminalManager.extraEnvironment()
+        env.putAll(extra)
+        env["OPERIT_EXTRA_ENV"] = extra.entries.joinToString(" ") { "${it.key}=${it.value}" }
         return env
     }
 }
