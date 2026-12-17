@@ -33,6 +33,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
 import com.ai.assistance.operit.terminal.data.PackageManagerType
 import com.ai.assistance.operit.terminal.data.SessionInitState
 import com.ai.assistance.operit.terminal.utils.SourceManager
@@ -49,6 +52,7 @@ import com.ai.assistance.operit.terminal.provider.type.LocalTerminalProvider
 import com.ai.assistance.operit.terminal.provider.type.SSHTerminalProvider
 import com.ai.assistance.operit.terminal.data.TerminalSessionData
 import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiTerminalEmulator
+import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiUtils
 
 class TerminalSessionCleanupPendingException(
     val sessionId: String,
@@ -91,6 +95,8 @@ class TerminalManager private constructor(
     private val closingSessions = ConcurrentHashMap.newKeySet<String>()
     private val sessionProcesses = ConcurrentHashMap<String, Process>()
     private val sessionStartups = ConcurrentHashMap<String, CompletableDeferred<Process?>>()
+    /** Sessions [createNewSession] is still waiting for; each goes, with its output, once the wait ends. */
+    private val startupWaits = ConcurrentHashMap<String, StartupWait>()
     private val processReapJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val localPtys = ConcurrentHashMap<String, Pty>()
     private val groupCloseJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
@@ -249,6 +255,7 @@ class TerminalManager private constructor(
         /** The variables that start a shell in the guard (none when there is none). */
         internal fun networkGuardEnvironment(): Map<String, String> {
             val guard = networkGuardProvider?.invoke() ?: return emptyMap()
+            guardMessages = setOf(guard.refusedMessage.trim(), guard.missingMessage.trim())
             return mapOf(
                 "OPERIT_NET_GUARD" to guard.statusFile,
                 "OPERIT_NET_GUARD_REFUSED" to guard.refusedMessage,
@@ -286,6 +293,27 @@ class TerminalManager private constructor(
         private const val TERMINAL_ENTER = "\r"
         private const val SESSION_INITIALIZATION_TIMEOUT_MS = 30_000L
         private const val SESSION_CLOSE_TIMEOUT_MS = 3_000L
+        /** What the start script prints when the network guard keeps a shell from starting. */
+        @Volatile private var guardMessages: Set<String> = emptySet()
+
+        /** Characters of startup output kept, which [startupExitReason] looks through. */
+        private const val STARTUP_OUTPUT_KEPT = 4_000
+        private const val PROBE_FAILED_LINE = "PRoot startup probe failed."
+
+        /**
+         * Why a shell stopped before it was ready: its exit code when known, then only the lines
+         * of [output] that are known messages (the network guard's, PRoot's failed probe). Nothing
+         * else the shell printed goes out: it can hold commands, passwords (sshpass) or paths, and
+         * the reason ends up in logs.
+         */
+        internal fun startupExitReason(exitCode: Int?, output: String, known: Set<String> = guardMessages): String {
+            val head = "Terminal exited before it was ready" + (exitCode?.let { " (exit code $it)" } ?: "")
+            val allowed = known.filter { it.isNotEmpty() }.toSet() + PROBE_FAILED_LINE
+            val lines = AnsiUtils.stripAnsi(output).replace("\r", "\n").lines()
+                .map { it.trim() }.filter { it in allowed }.distinct()
+            if (lines.isEmpty()) return head
+            return "$head: " + lines.joinToString(" ")
+        }
     }
 
     init {
@@ -334,17 +362,26 @@ class TerminalManager private constructor(
         val newSession = sessionManager.createNewSession(title, terminalType, makeCurrent, automation)
         val startup = CompletableDeferred<Process?>()
         sessionStartups[newSession.id] = startup
+        val wait = StartupWait()
+        startupWaits[newSession.id] = wait
 
         // 异步初始化会话
         initializeSession(newSession.id, startup)
 
-        // 等待会话初始化完成
-        val success = try {
+        // 等待会话初始化完成；shell 在就绪前退出、启动失败或会话被关闭时立即结束等待，并带上原因
+        val outcome = try {
             withTimeoutOrNull(SESSION_INITIALIZATION_TIMEOUT_MS) {
-                terminalState.first { state ->
-                    val session = state.sessions.find { it.id == newSession.id }
-                    session?.initState == com.ai.assistance.operit.terminal.data.SessionInitState.READY
-                }
+                merge(
+                    terminalState.map { state ->
+                        val session = state.sessions.find { it.id == newSession.id }
+                        when {
+                            session == null || session.commandLifecycle.closed -> StartupOutcome.Stopped(wait.closedReason())
+                            session.initState == com.ai.assistance.operit.terminal.data.SessionInitState.READY -> StartupOutcome.Ready
+                            else -> null
+                        }
+                    },
+                    flow { emit(StartupOutcome.Stopped(wait.failed.await())) },
+                ).filterNotNull().first()
             }
         } catch (cancelled: CancellationException) {
             val terminated = closeSessionAndAwait(newSession.id, SESSION_CLOSE_TIMEOUT_MS)
@@ -352,9 +389,11 @@ class TerminalManager private constructor(
                 throw TerminalSessionCleanupPendingCancellationException(newSession.id, cancelled)
             }
             throw cancelled
+        } finally {
+            startupWaits.remove(newSession.id, wait)
         }
 
-        if (success == null) {
+        if (outcome == null) {
             Log.e(TAG, "Session initialization timeout for session: ${newSession.id}")
             val terminated = closeSessionAndAwait(newSession.id, SESSION_CLOSE_TIMEOUT_MS)
             if (!terminated) {
@@ -365,9 +404,55 @@ class TerminalManager private constructor(
             }
             throw Exception("Session initialization timeout")
         }
+        // Ready only if it still is: the shell may have stopped, or the session been closed, meanwhile.
+        val current = sessionManager.getSession(newSession.id)
+        val failure = when {
+            outcome is StartupOutcome.Stopped -> outcome.reason
+            wait.reason != null -> wait.reason
+            current == null || current.commandLifecycle.closed -> wait.closedReason()
+            else -> null
+        }
+        failure?.let { reason ->
+            // The reason carries only known messages (see startupExitReason): safe to log.
+            Log.e(TAG, "Session ${newSession.id} stopped before it was ready")
+            val terminated = closeSessionAndAwait(newSession.id, SESSION_CLOSE_TIMEOUT_MS)
+            if (!terminated) {
+                throw TerminalSessionCleanupPendingException(newSession.id, "$reason; cleanup is still pending")
+            }
+            throw Exception(reason)
+        }
 
         Log.d(TAG, "Session ${newSession.id} initialized successfully")
-        return sessionManager.getSession(newSession.id) ?: newSession
+        return current ?: newSession
+    }
+
+    private sealed interface StartupOutcome {
+        object Ready : StartupOutcome
+        class Stopped(val reason: String) : StartupOutcome
+    }
+
+    /** A session [createNewSession] waits for: what it printed so far, and why it stopped first. */
+    private class StartupWait {
+        /** Bounded to [STARTUP_OUTPUT_KEPT]; guarded by itself. */
+        val output = StringBuilder()
+        @Volatile var reason: String? = null
+            private set
+        val failed = CompletableDeferred<String>()
+
+        @Synchronized
+        fun fail(why: String) {
+            if (reason != null) return
+            reason = why
+            failed.complete(why)
+        }
+
+        /** Closed before ready: the shell's own reason when it gave one first. */
+        fun closedReason(): String = reason ?: "Terminal was closed before it was ready"
+    }
+
+    /** Ends [createNewSession]'s wait at once with [reason], if it is still waiting for [sessionId]. */
+    private fun failStartup(sessionId: String, reason: String) {
+        startupWaits[sessionId]?.fail(reason)
     }
 
     /**
@@ -860,6 +945,7 @@ class TerminalManager private constructor(
             if (success) {
                 startSession(sessionId, startup)
             } else {
+                failStartup(sessionId, "Terminal environment initialization failed")
                 closingSessions.remove(sessionId)
                 startup.complete(null)
                 sessionStartups.remove(sessionId, startup)
@@ -901,6 +987,14 @@ class TerminalManager private constructor(
                 }
                 startup.complete(terminalSession.process)
                 val sessionWriter = terminalSession.stdin.writer()
+                // If the shell stops before it is ready, what it printed (kept in the wait) says why.
+                fun reportStartupExit() {
+                    val wait = startupWaits[sessionId] ?: return
+                    val exitCode = if (terminalSession.process.isAlive) null
+                        else runCatching { terminalSession.process.exitValue() }.getOrNull()
+                    val output = synchronized(wait.output) { wait.output.toString() }
+                    wait.fail(startupExitReason(exitCode, output))
+                }
 
                 // 启动读取协程
                 val readJob = launch(ptyReadDispatcher, start = CoroutineStart.LAZY) {
@@ -913,6 +1007,14 @@ class TerminalManager private constructor(
                             while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                                 val chunk = String(buffer, 0, bytesRead)
                                 Log.d(TAG, "Read chunk: '$chunk'")
+                                startupWaits[sessionId]?.output?.let { kept ->
+                                    synchronized(kept) {
+                                        kept.append(chunk)
+                                        if (kept.length > STARTUP_OUTPUT_KEPT) {
+                                            kept.delete(0, kept.length - STARTUP_OUTPUT_KEPT)
+                                        }
+                                    }
+                                }
                                 synchronized(session.commandLifecycle) {
                                     if (!session.commandLifecycle.closed) {
                                         outputProcessor.processOutput(sessionId, chunk, sessionManager)
@@ -941,6 +1043,7 @@ class TerminalManager private constructor(
                                     while (terminalSession.process.isAlive) delay(25)
                                 }
                             }
+                            reportStartupExit()
                             handleTerminalSessionExit(sessionId, terminalSession)
                             // A dead reader cannot safely service any subsequent command.
                             retireTerminalOutput(sessionId, pty)
@@ -950,6 +1053,7 @@ class TerminalManager private constructor(
                 val exitJob = launch(start = CoroutineStart.LAZY) {
                     val drained = awaitTerminalExit({ terminalSession.process.isAlive }, readJob)
                     logLifecycle("session=$sessionId processExited outputDrained=$drained")
+                    reportStartupExit()
                     handleTerminalSessionExit(sessionId, terminalSession)
                     withContext(NonCancellable) {
                         readJob.cancel()
@@ -978,6 +1082,8 @@ class TerminalManager private constructor(
                     exitJob.start()
                 }
             } catch (e: Exception) {
+                // Only the error's type: its message (an SSH host, a path) may not go out or into logs.
+                failStartup(sessionId, "Terminal could not start (${e.javaClass.simpleName})")
                 startup.complete(sessionProcesses[sessionId])
                 if (sessionManager.getSession(sessionId) == null) {
                     sessionProcesses[sessionId]?.let { process ->
