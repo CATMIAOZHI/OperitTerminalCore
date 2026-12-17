@@ -490,6 +490,8 @@ class LocalTerminalProvider(
         val extra = TerminalManager.extraEnvironment()
         env.putAll(extra)
         env["OPERIT_EXTRA_ENV"] = extra.entries.joinToString(" ") { "${it.key}=${it.value}" }
+        // Only the start script reads these: they never reach the Ubuntu shell.
+        env.putAll(TerminalManager.networkGuardEnvironment())
         return env
     }
 }

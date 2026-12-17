@@ -69,7 +69,7 @@ private fun processExecutable(pid: Int): String? = runCatching {
     checkNotNull(procReader.get()).text(File("/proc/$pid/cmdline")).substringBefore('\u0000').substringAfterLast('/')
 }.getOrNull()
 
-private val prootExecutables = setOf("proot", "proot.bin", "libproot.so")
+private val prootExecutables = setOf("proot", "proot-net", "proot.bin", "libproot.so")
 
 private fun tracerOf(pid: Int): Int? = runCatching {
     checkNotNull(procReader.get()).text(File("/proc/$pid/status")).lineSequence()

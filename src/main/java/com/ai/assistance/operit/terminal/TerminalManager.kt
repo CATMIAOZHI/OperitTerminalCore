@@ -226,6 +226,36 @@ class TerminalManager private constructor(
 
         internal fun sshProxy(host: String): Pair<String, Int>? = sshProxyProvider?.invoke(host)
 
+        /**
+         * Where the host keeps the terminal's network guard: while it gives one, every Ubuntu
+         * shell starts in the PRoot that sends all its network traffic through the proxy the
+         * [NetworkGuard.statusFile] describes; a shell that cannot (chroot, guard missing) does
+         * not start. A provider that throws keeps the shell from starting.
+         */
+        data class NetworkGuard(
+            val statusFile: String,
+            /** Shown when the shell cannot start in it (chroot). */
+            val refusedMessage: String,
+            /** Shown when the guard is not in this build. */
+            val missingMessage: String,
+        )
+
+        @Volatile private var networkGuardProvider: (() -> NetworkGuard?)? = null
+
+        fun setNetworkGuardProvider(provider: (() -> NetworkGuard?)?) {
+            networkGuardProvider = provider
+        }
+
+        /** The variables that start a shell in the guard (none when there is none). */
+        internal fun networkGuardEnvironment(): Map<String, String> {
+            val guard = networkGuardProvider?.invoke() ?: return emptyMap()
+            return mapOf(
+                "OPERIT_NET_GUARD" to guard.statusFile,
+                "OPERIT_NET_GUARD_REFUSED" to guard.refusedMessage,
+                "OPERIT_NET_GUARD_MISSING" to guard.missingMessage,
+            )
+        }
+
         internal fun extraEnvironment(): Map<String, String> =
             extraEnvironmentProvider?.invoke().orEmpty().onEach { (key, value) ->
                 require(key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && value.none { it.isWhitespace() || it == '"' || it == '\'' || it == '\\' || it == '$' || it == '`' }) {
@@ -1167,6 +1197,8 @@ class TerminalManager private constructor(
         val libraries = mapOf(
             "liboperit_proot.so" to "proot",
             "liboperit_loader.so" to "loader",
+            "liboperit_proot_net.so" to "proot-net",
+            "liboperit_loader_net.so" to "loader-net",
             "libbash.so" to "bash",
             "libsudo.so" to "sudo"
         )
@@ -1370,9 +1402,28 @@ EOF
           fi
         }
         run_proot_binary(){
+          # With Orbit Proxy on, nothing of Ubuntu runs outside the PRoot that sends its network
+          # through it, not even the startup probes.
+          if [ -n "${'$'}OPERIT_NET_GUARD" ]; then
+            if [ ! -x "${'$'}BIN/proot-net" ] || [ ! -e "${'$'}BIN/loader-net" ]; then
+              echo "${'$'}OPERIT_NET_GUARD_MISSING" >&2
+              return 1
+            fi
+            LD_LIBRARY_PATH= PROOT_LOADER="${'$'}BIN/loader-net" "${'$'}BIN/proot-net" --orbit-net="${'$'}OPERIT_NET_GUARD" "${'$'}@"
+            return
+          fi
           LD_LIBRARY_PATH= "${'$'}BIN/proot" "${'$'}@"
         }
         exec_proot_binary(){
+          # With Orbit Proxy on, the shell runs only in the PRoot that sends its network through it.
+          if [ -n "${'$'}OPERIT_NET_GUARD" ]; then
+            if [ ! -x "${'$'}BIN/proot-net" ] || [ ! -e "${'$'}BIN/loader-net" ]; then
+              echo "${'$'}OPERIT_NET_GUARD_MISSING" >&2
+              return 1
+            fi
+            LD_LIBRARY_PATH= PROOT_LOADER="${'$'}BIN/loader-net" exec "${'$'}BIN/proot-net" --orbit-net="${'$'}OPERIT_NET_GUARD" "${'$'}@"
+            return 1
+          fi
           LD_LIBRARY_PATH= exec "${'$'}BIN/proot" "${'$'}@"
         }
         LAST_PROOT_PROBE_STATUS=0
@@ -1682,6 +1733,11 @@ EOF
           mkdir -p "${'$'}UBUNTU_PATH$homeDir" 2>/dev/null
 
           if [ "${'$'}USE_CHROOT" = "1" ]; then
+            # chroot runs outside PRoot: its network could not be sent through Orbit Proxy.
+            if [ -n "${'$'}OPERIT_NET_GUARD" ]; then
+              echo "${'$'}OPERIT_NET_GUARD_REFUSED" >&2
+              return 1
+            fi
             CMD_FILE="${'$'}TMPDIR/command_to_exec"
             printf "%s" "${'$'}COMMAND_TO_EXEC" > "${'$'}CMD_FILE" 2>/dev/null || true
             CHROOT_WRAPPER="${'$'}TMPDIR/operit_chroot_wrapper.sh"
