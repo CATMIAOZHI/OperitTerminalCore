@@ -1404,8 +1404,9 @@ EOF
         run_proot_binary(){
           # With Orbit Proxy on, nothing of Ubuntu runs outside the PRoot that sends its network
           # through it, not even the startup probes.
+          # -f, not -x: this bash's -x reports no file as executable on Android, not even /system/bin/sh.
           if [ -n "${'$'}OPERIT_NET_GUARD" ]; then
-            if [ ! -x "${'$'}BIN/proot-net" ] || [ ! -e "${'$'}BIN/loader-net" ]; then
+            if [ ! -f "${'$'}BIN/proot-net" ] || [ ! -f "${'$'}BIN/loader-net" ]; then
               echo "${'$'}OPERIT_NET_GUARD_MISSING" >&2
               return 1
             fi
@@ -1417,7 +1418,7 @@ EOF
         exec_proot_binary(){
           # With Orbit Proxy on, the shell runs only in the PRoot that sends its network through it.
           if [ -n "${'$'}OPERIT_NET_GUARD" ]; then
-            if [ ! -x "${'$'}BIN/proot-net" ] || [ ! -e "${'$'}BIN/loader-net" ]; then
+            if [ ! -f "${'$'}BIN/proot-net" ] || [ ! -f "${'$'}BIN/loader-net" ]; then
               echo "${'$'}OPERIT_NET_GUARD_MISSING" >&2
               return 1
             fi
